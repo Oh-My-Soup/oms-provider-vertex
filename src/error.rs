@@ -1,0 +1,114 @@
+//! Error definitions for `oms-provider-vertex` (RFC-0001 v5 §4.4 Slot 1, B4, B5, R19).
+
+use oms_contracts::{ContractError, LogicalCallId};
+use oms_sdk::SdkError;
+use std::fmt;
+use thiserror::Error;
+
+/// Classification of an RFC-0001 B4 malformed native correlation failure for Vertex Gemini `functionCall` parts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MalformedCorrelationKind {
+    /// A `functionCall` omitted or sent an empty/whitespace `name`.
+    MissingOrEmptyFunctionName,
+    /// A `functionCall` included an explicit `id` field that was empty, whitespace, or invalid.
+    EmptyExplicitCallId,
+    /// Two or more `functionCall` parts in the same batch shared the same explicit `id`.
+    DuplicateExplicitCallId,
+}
+
+impl fmt::Display for MalformedCorrelationKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingOrEmptyFunctionName => f.write_str("missing_or_empty_function_name"),
+            Self::EmptyExplicitCallId => f.write_str("empty_explicit_call_id"),
+            Self::DuplicateExplicitCallId => f.write_str("duplicate_explicit_call_id"),
+        }
+    }
+}
+
+/// Typed errors produced by [`crate::VertexGeminiProvider`], Vertex endpoint validation,
+/// request encoding, verbatim `thoughtSignature` replay verification, and SSE/JSON parsing.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum VertexError {
+    /// RFC-0001 B4: Provider batch contained malformed/empty function names or empty/colliding
+    /// explicit `functionCall.id`s.
+    ///
+    /// Distinct internal [`LogicalCallId`]s are assigned for diagnostics, and the malformed
+    /// batch is rejected BEFORE execution without fabricating synthetic native IDs.
+    #[error("MalformedNativeCorrelation ({kind}): {detail}")]
+    MalformedNativeCorrelation {
+        kind: MalformedCorrelationKind,
+        logical_call_ids: Vec<LogicalCallId>,
+        native_call_id: Option<String>,
+        detail: String,
+    },
+
+    /// Checked non-wrapping identifier counter overflowed `u64::MAX`.
+    #[error("checked identifier overflow: {0}")]
+    IdOverflow(String),
+
+    /// Invalid Vertex configuration, traversal injection, embedded credential query parameter,
+    /// or forbidden redirect policy (RFC-0001 R19, B5).
+    #[error("invalid Google Vertex AI provider config: {0}")]
+    InvalidConfig(String),
+
+    /// HTTP credential broker returned a non-2xx status code.
+    #[error("Google Vertex AI HTTP error {status} (code={provider_code:?}): {body_excerpt}")]
+    HttpStatus {
+        status: u16,
+        provider_code: Option<String>,
+        body_excerpt: String,
+    },
+
+    /// Provider emitted an explicit in-band JSON `error` payload.
+    #[error("Google Vertex AI provider failed (code={code:?}): {message}")]
+    ProviderResponseFailed {
+        code: Option<String>,
+        message: String,
+    },
+
+    /// Response body or SSE stream was syntactically or semantically malformed.
+    #[error("malformed Google Vertex AI payload: {0}")]
+    MalformedResponse(String),
+
+    /// Verbatim `thoughtSignature` or correlation replay payload failed digest verification.
+    #[error("replay payload integrity error: {0}")]
+    ReplayIntegrityError(String),
+
+    /// JSON encoding or decoding failure.
+    #[error("JSON codec error: {0}")]
+    Json(String),
+
+    /// Downstream `mpsc::Sender<ProviderEvent>` receiver was dropped mid-stream.
+    #[error("provider event stream receiver dropped")]
+    StreamReceiverClosed,
+
+    /// Underlying `oms-contracts` validation failure.
+    #[error("contract error: {0}")]
+    Contract(#[from] ContractError),
+
+    /// Underlying `oms-sdk` / `HttpCredentialBroker` transport or capability failure.
+    #[error("broker error: {0}")]
+    Broker(#[from] SdkError),
+}
+
+impl VertexError {
+    /// Returns `true` if this error is an RFC-0001 B4 malformed native correlation rejection.
+    pub const fn is_malformed_native_correlation(&self) -> bool {
+        matches!(self, Self::MalformedNativeCorrelation { .. })
+    }
+}
+
+impl From<VertexError> for SdkError {
+    fn from(err: VertexError) -> Self {
+        match err {
+            VertexError::Broker(sdk_err) => sdk_err,
+            VertexError::Contract(contract_err) => Self::Contract(contract_err),
+            VertexError::InvalidConfig(msg) => Self::InvalidArgument(msg),
+            VertexError::StreamReceiverClosed => {
+                Self::Cancelled("provider event receiver dropped".to_owned())
+            }
+            other => Self::Internal(other.to_string()),
+        }
+    }
+}

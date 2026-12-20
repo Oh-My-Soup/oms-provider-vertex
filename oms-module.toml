@@ -1,0 +1,47 @@
+manifest_schema_version = "0.1.0"
+module_id = "oms/provider-vertex"
+publisher_id = "pub-oms-dev"
+module_package_version = "0.1.0"
+rust_sdk_version = "0.1.0"
+target_triple = "x86_64-unknown-linux-gnu"
+transport = "static_rust"
+trust_class = "trusted_static"
+description = "Google Vertex AI Gemini provider (Slot 1, brokered OAuth2 HTTP, regional/global endpoints, thoughtSignature replay, safety isolation)"
+
+[[interfaces]]
+slot = "provider"
+version_range = "^0.1.0"
+protocol_range = "^0.1.0"
+negotiated_features = [
+    "streaming_sse",
+    "json_fallback",
+    "parallel_tool_calls",
+    "thought_signature_replay",
+    "safety_isolation",
+    "positional_function_correlation",
+    "vertex_regional_routing",
+]
+
+[[interfaces.capabilities]]
+cap = "network_connect"
+origin = "https://aiplatform.googleapis.com"
+protocol = "https"
+redirect_policy = { mode = "deny_all" }
+
+[[interfaces.capabilities]]
+cap = "network_connect"
+origin = "https://us-central1-aiplatform.googleapis.com"
+protocol = "https"
+redirect_policy = { mode = "deny_all" }
+
+[[interfaces.capabilities]]
+cap = "secret_use"
+secret_handle = "google-vertex-oauth"
+destination_origin = "https://aiplatform.googleapis.com"
+operation = "http_bearer_auth"
+
+[[interfaces.capabilities]]
+cap = "secret_use"
+secret_handle = "google-vertex-oauth"
+destination_origin = "https://us-central1-aiplatform.googleapis.com"
+operation = "http_bearer_auth"
