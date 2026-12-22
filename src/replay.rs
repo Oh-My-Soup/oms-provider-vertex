@@ -23,7 +23,8 @@ pub enum VertexSignedPartKind {
 /// Single verbatim `thoughtSignature` record captured from a Vertex Gemini model turn.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VertexSignedPartRecord {
-    /// Original 0-based part position within the model turn.
+    /// Position among the parts of the model turn that are sent back: signed parts, and text and
+    /// calls without a signature.
     pub part_index: usize,
     /// Part kind (`thought`, `text`, or `function_call`).
     pub kind: VertexSignedPartKind,
@@ -38,7 +39,8 @@ pub struct VertexSignedPartRecord {
     /// Native explicit `functionCall.id`, if Vertex Gemini provided one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_call_id: Option<String>,
-    /// Internal [`LogicalCallId`] when `kind == FunctionCall`.
+    /// [`LogicalCallId`] that the provider gave the call when `kind == FunctionCall`. The runtime
+    /// numbers the calls of a session anew, so it does not identify the call in the history.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logical_call_id: Option<LogicalCallId>,
 }

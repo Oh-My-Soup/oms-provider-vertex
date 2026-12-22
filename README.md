@@ -18,6 +18,10 @@ Select it with `--provider vertex`. The default model is `gemini-2.5-pro`.
 | `GOOGLE_CLOUD_QUOTA_PROJECT` | Optional. Quota project |
 | `VERTEX_ENDPOINT` or `VERTEX_ENDPOINT_OVERRIDE` | Optional. Custom endpoint URL |
 
+OMS stops using a JWT access token when it expires. An opaque token (`ya29.`) does not name its expiry, so only the server refuses it.
+
+Thought signatures are sent back only to the same endpoint, account and model family. After a switch to another model, older signatures are left out.
+
 ## Permissions
 
 - Network: `https://aiplatform.googleapis.com`, `https://us-central1-aiplatform.googleapis.com`

@@ -74,6 +74,13 @@ struct StreamAccumulator {
     seen_any_chunk: bool,
 }
 
+impl StreamAccumulator {
+    /// Whether the last chunk of a reply has arrived.
+    const fn has_end_marker(&self) -> bool {
+        self.finish_reason.is_some() || self.prompt_block_reason.is_some()
+    }
+}
+
 /// Incremental byte-buffered SSE parser for Vertex AI Gemini `streamGenerateContent?alt=sse`.
 ///
 /// Buffers raw network bytes up to line ending boundaries before decoding UTF-8,
@@ -126,13 +133,21 @@ impl VertexSseParser {
     ) -> Result<ProviderTurnResult, VertexError> {
         if !self.done {
             if let Some(frame) = self.decoder.finish().map_err(sse_utf8_error)? {
-                process_sse_data(&frame.data, &mut self.acc, ctx, id_alloc, event_tx).await?;
+                self.done =
+                    process_sse_data(&frame.data, &mut self.acc, ctx, id_alloc, event_tx).await?;
             }
         }
 
         if !self.acc.seen_any_chunk {
             return Err(VertexError::MalformedResponse(
                 "Google Vertex AI SSE stream contained zero response chunks".to_owned(),
+            ));
+        }
+
+        if !self.done && !self.acc.has_end_marker() {
+            return Err(VertexError::MalformedResponse(
+                "Google Vertex AI SSE stream ended before `finishReason`, so the reply is incomplete"
+                    .to_owned(),
             ));
         }
 
@@ -550,7 +565,14 @@ async fn finalize_turn(
     let mut correlations: Vec<VertexCallCorrelation> = Vec::new();
     let mut has_host_tool_calls = false;
 
-    for (part_index, part) in acc.parts.into_iter().enumerate() {
+    let mut part_index = 0usize;
+    for part in acc.parts {
+        let is_sent_back = match &part {
+            PartState::Thought {
+                thought_signature, ..
+            } => thought_signature.is_some(),
+            PartState::Text { .. } | PartState::FunctionCall { .. } => true,
+        };
         match part {
             PartState::Thought {
                 text,
@@ -653,6 +675,7 @@ async fn finalize_turn(
                 tool_calls.push(spec);
             }
         }
+        part_index += usize::from(is_sent_back);
     }
 
     for spec in &tool_calls {

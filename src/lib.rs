@@ -40,8 +40,8 @@ pub use config::{
     GOOGLE_VERTEX_API_FAMILY, LogicalCallIdAllocator, PROVIDER_ID, PROVIDER_MODULE_ID,
     PROVIDER_VERSION, StaticEpochProvider, SystemClock, VertexGeminiConfig, VertexLocation,
     VertexSafetySetting, VertexServiceTier, VertexThinkingConfig, VertexThinkingLevel,
-    resolve_vertex_endpoint, validate_location_str, validate_model_id, validate_project_id,
-    validate_publisher,
+    model_family, resolve_vertex_endpoint, validate_location_str, validate_model_id,
+    validate_project_id, validate_publisher,
 };
 pub use encode::{
     ContributionResolver, EncodeOptions, EncodedVertexRequest, InMemoryContributionResolver,

@@ -41,7 +41,7 @@ pub const DEFAULT_COMPAT_CLASS: &str = "google-vertex-gemini-v1";
 /// Default request/response encoding revision for [`ReplayCompatibilityKey`].
 pub const DEFAULT_ENCODING_REV: &str = "vertex-gemini-v1";
 
-/// Default per-request HTTP timeout in milliseconds.
+/// Default for [`VertexGeminiConfig::timeout_ms`].
 pub const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 
 /// Target Vertex AI location controlling endpoint host selection.
@@ -214,7 +214,7 @@ pub struct VertexGeminiConfig {
     /// Optional GCP billing/quota project sent via `x-goog-user-project` header.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_project_id: Option<String>,
-    /// Model compatibility class scoped into [`ReplayCompatibilityKey`].
+    /// Compatibility class scoped into [`ReplayCompatibilityKey`] together with the model family.
     pub compat_class: String,
     /// Encoding revision scoped into [`ReplayCompatibilityKey`].
     pub encoding_rev: String,
@@ -243,7 +243,7 @@ pub struct VertexGeminiConfig {
     /// Defaults to [`RedirectPolicy::DenyAll`] (fail closed per B5).
     #[serde(default)]
     pub redirect_policy: RedirectPolicy,
-    /// Request timeout in milliseconds passed to the HTTP broker.
+    /// Longest wait for the response headers and for each next part of the body, in milliseconds.
     #[serde(default = "default_timeout_ms")]
     pub timeout_ms: u64,
     /// Whether to target `:streamGenerateContent?alt=sse` (`true`) or `:generateContent` (`false`).
@@ -441,7 +441,14 @@ impl VertexGeminiConfig {
 
     /// Derive the full [`ReplayCompatibilityKey`] scoping durable `ReplayAttachment`s
     /// (`thoughtSignature` blocks and function-call correlation metadata).
+    ///
+    /// The key is for the configured model.
     pub fn compatibility_key(&self) -> ReplayCompatibilityKey {
+        self.compatibility_key_for_model(&self.model)
+    }
+
+    /// Derive the [`ReplayCompatibilityKey`] for `model`, which a request plan can choose.
+    pub fn compatibility_key_for_model(&self, model: &str) -> ReplayCompatibilityKey {
         let endpoint = resolve_vertex_base_url(self).unwrap_or_else(|_| {
             format!(
                 "vertex://{}/{}",
@@ -454,10 +461,24 @@ impl VertexGeminiConfig {
             api_family: GOOGLE_VERTEX_API_FAMILY.to_owned(),
             endpoint,
             account_scope: self.account_affinity.clone(),
-            model_compat_class: self.compat_class.clone(),
+            model_compat_class: format!("{}:{}", self.compat_class, model_family(model)),
             encoding_rev: self.encoding_rev.clone(),
         }
     }
+}
+
+/// Model family of `model`: its name without `-latest` or a version such as `-001` or `@001`.
+///
+/// Thought signatures are only replayed to the family that produced them.
+pub fn model_family(model: &str) -> String {
+    let name = model.trim().to_ascii_lowercase();
+    let name = name.split('@').next().unwrap_or(&name);
+    let is_version =
+        |suffix: &str| suffix.len() == 3 && suffix.bytes().all(|byte| byte.is_ascii_digit());
+    name.rsplit_once('-')
+        .filter(|(_, suffix)| *suffix == "latest" || is_version(suffix))
+        .map_or(name, |(family, _)| family)
+        .to_owned()
 }
 
 /// Strictly validate a Vertex `project_id` path segment fail-closed (RFC-0001 R19).

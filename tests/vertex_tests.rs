@@ -4,29 +4,33 @@
 #![forbid(unsafe_code)]
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     fmt::Write as _,
     sync::{Arc, Mutex},
 };
 
+use async_trait::async_trait;
 use oms_contracts::{
-    ApprovalSeverity, AttemptId, AuthorizationDomain, BlobRef, BranchId, CanonicalMessage,
-    CapabilitySpec, ContentBlock, ContentDigest, ContractSlot, ExecutionOwner, LogicalCallId,
-    MessageRole, ModuleId, ModuleManifest, ModuleTransport, MountMode, NetworkProtocol,
-    ProviderAccountAffinity, ProviderCallId, ProviderEvent, ProviderFinishReason,
-    ProviderRequestPlan, RedirectPolicy, ReplayAttachment, ReplayCompatibilityKey, ReplayMode,
-    RunId, SchedulingClass, SecretHandleId, SessionId, SpeculationClass, ToolDescriptor,
-    ToolOutcome, ToolOutput, ToolResultBlock, TrustClass, TurnId,
+    ApprovalSeverity, ArtifactDigest, AttemptId, AuthorizationDomain, BlobRef, BranchId,
+    CanonicalMessage, CapabilitySpec, ContentBlock, ContentDigest, ContractSlot, DeliveryState,
+    ExecutionContextScope, ExecutionOwner, HttpBrokerRequest, HttpBrokerResponse, InjectionReceipt,
+    LogicalCallId, MessageRole, ModuleId, ModuleManifest, ModuleTransport, MountMode,
+    NetworkProtocol, PromptRegion, ProviderAccountAffinity, ProviderCallId, ProviderEvent,
+    ProviderFinishReason, ProviderRequestPlan, ProviderTurnResult, RedirectPolicy,
+    ReplayAttachment, ReplayCompatibilityKey, ReplayMode, RunId, SchedulingClass, SecretHandleId,
+    SessionId, SpeculationClass, ToolDescriptor, ToolOutcome, ToolOutput, ToolResultBlock,
+    TrustClass, TurnId,
 };
+use oms_provider_support::MAX_SSE_BODY_BYTES;
 use oms_provider_vertex::{
-    EncodeOptions, FixedClock, GOOGLE_VERTEX_API_FAMILY, InMemoryReplayPayloadStore,
-    LogicalCallIdAllocator, MalformedCorrelationKind, PROVIDER_ID, PROVIDER_MODULE_ID,
-    ParseContext, ReplayPayloadStore, VertexError, VertexGeminiConfig, VertexGeminiProvider,
-    VertexLocation, VertexSafetySetting, VertexServiceTier, VertexThinkingConfig,
-    VertexThinkingLevel, encode_vertex_request_with_options, is_sse_response, parse_vertex_chunks,
-    resolve_vertex_endpoint,
+    EncodeOptions, FixedClock, GOOGLE_VERTEX_API_FAMILY, InMemoryContributionResolver,
+    InMemoryReplayPayloadStore, LogicalCallIdAllocator, MalformedCorrelationKind, PROVIDER_ID,
+    PROVIDER_MODULE_ID, ParseContext, ReplayPayloadStore, VertexError, VertexGeminiConfig,
+    VertexGeminiProvider, VertexLocation, VertexSafetySetting, VertexServiceTier,
+    VertexThinkingConfig, VertexThinkingLevel, encode_vertex_request_with_options, is_sse_response,
+    parse_vertex_chunks, resolve_vertex_endpoint,
 };
-use oms_sdk::{Provider, SdkError};
+use oms_sdk::{HttpBrokerStreamResponse, HttpCredentialBroker, Provider, SdkError};
 use oms_security_runtime::{
     BrokerSecretEntry, LiveEpochFence, ProtectedSecret, ScopedHttpCredentialBroker,
     StreamingLiteralRedactor, canonical_origin,
@@ -235,10 +239,7 @@ async fn run_turn_against(
     status_line: &'static str,
     content_type: &'static str,
     body: String,
-) -> (
-    Result<oms_contracts::ProviderTurnResult, VertexError>,
-    Vec<ProviderEvent>,
-) {
+) -> (Result<ProviderTurnResult, VertexError>, Vec<ProviderEvent>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
     let server = tokio::spawn(async move {
@@ -1513,4 +1514,636 @@ async fn test_8_projection_constraints_and_replay_store_integrity() {
     )
     .unwrap_err();
     assert!(matches!(err, VertexError::ReplayIntegrityError(_)));
+}
+
+// ============================================================================
+// Replies in a Tool Loop & Streamed Responses
+// ============================================================================
+
+fn stream_config() -> VertexGeminiConfig {
+    VertexGeminiConfig::new(
+        "gcp-stream",
+        VertexLocation::Global,
+        "gemini-2.5-pro",
+        ProviderAccountAffinity::new("acct-stream").unwrap(),
+        SecretHandleId::new("vertex-oauth").unwrap(),
+    )
+}
+
+/// Broker that returns queued SSE replies and records the requests.
+struct MockHttpBroker {
+    captured_requests: Mutex<Vec<HttpBrokerRequest>>,
+    queued_responses: Mutex<VecDeque<Result<HttpBrokerResponse, SdkError>>>,
+}
+
+impl MockHttpBroker {
+    fn new(responses: Vec<Result<HttpBrokerResponse, SdkError>>) -> Self {
+        Self {
+            captured_requests: Mutex::new(Vec::new()),
+            queued_responses: Mutex::new(responses.into()),
+        }
+    }
+
+    fn captured(&self) -> Vec<HttpBrokerRequest> {
+        self.captured_requests.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl HttpCredentialBroker for MockHttpBroker {
+    async fn execute_http(&self, req: HttpBrokerRequest) -> Result<HttpBrokerResponse, SdkError> {
+        self.captured_requests.lock().unwrap().push(req);
+        self.queued_responses.lock().unwrap().pop_front().unwrap()
+    }
+}
+
+fn sse_ok(body: &str) -> HttpBrokerResponse {
+    HttpBrokerResponse {
+        status: 200,
+        headers: BTreeMap::from([("content-type".to_owned(), "text/event-stream".to_owned())]),
+        body: body.as_bytes().to_vec(),
+        final_url: "https://aiplatform.googleapis.com".to_owned(),
+        redirect_count: 0,
+    }
+}
+
+type Chunk = Result<Vec<u8>, SdkError>;
+
+/// Broker that returns one response as a stream. A buffered request fails.
+struct StreamingBroker {
+    response: Mutex<Option<HttpBrokerStreamResponse>>,
+}
+
+#[async_trait]
+impl HttpCredentialBroker for StreamingBroker {
+    async fn execute_http(&self, _req: HttpBrokerRequest) -> Result<HttpBrokerResponse, SdkError> {
+        Err(SdkError::Internal("the provider must stream".to_owned()))
+    }
+
+    async fn execute_http_stream(
+        &self,
+        _req: HttpBrokerRequest,
+    ) -> Result<HttpBrokerStreamResponse, SdkError> {
+        Ok(self.response.lock().unwrap().take().unwrap())
+    }
+}
+
+/// Provider whose next response has `chunks`. The response stays open while the sender lives.
+fn streaming_provider(
+    status: u16,
+    content_type: Option<&str>,
+    chunks: Vec<Chunk>,
+) -> (VertexGeminiProvider, mpsc::Sender<Chunk>) {
+    let (sender, receiver) = mpsc::channel(chunks.len() + 1);
+    for chunk in chunks {
+        sender.try_send(chunk).unwrap();
+    }
+    let response = HttpBrokerStreamResponse {
+        status,
+        headers: content_type
+            .map(|value| ("content-type".to_owned(), value.to_owned()))
+            .into_iter()
+            .collect(),
+        final_url: "https://provider.example".to_owned(),
+        redirect_count: 0,
+        chunks: receiver,
+    };
+    let broker = StreamingBroker {
+        response: Mutex::new(Some(response)),
+    };
+    let provider = VertexGeminiProvider::new(stream_config(), Arc::new(broker))
+        .unwrap()
+        .with_clock(Arc::new(FixedClock::new(1_700_000_000_000)));
+    (provider, sender)
+}
+
+fn first_plan() -> ProviderRequestPlan {
+    mk_plan(
+        1,
+        "gemini-2.5-pro",
+        vec![first_message()],
+        vec![sample_tool("read_file")],
+    )
+}
+
+fn first_message() -> CanonicalMessage {
+    mk_msg(
+        1,
+        None,
+        1,
+        MessageRole::User,
+        vec![ContentBlock::Text {
+            text: "Read a.rs".to_owned(),
+        }],
+    )
+}
+
+async fn run_chunks(
+    status: u16,
+    content_type: Option<&str>,
+    chunks: Vec<Chunk>,
+) -> (Result<ProviderTurnResult, VertexError>, Vec<ProviderEvent>) {
+    let (provider, sender) = streaming_provider(status, content_type, chunks);
+    drop(sender);
+    let (tx, rx) = mpsc::channel(32);
+    let result = provider.stream_turn_typed(first_plan(), tx).await;
+    let mut events = drain_events(rx).await;
+    for event in &mut events {
+        // The time differs between runs.
+        if let ProviderEvent::RequestAcknowledged {
+            acknowledged_at_unix_ms,
+            ..
+        } = event
+        {
+            *acknowledged_at_unix_ms = 0;
+        }
+    }
+    (result, events)
+}
+
+fn split_chunks(body: &str, split: usize) -> Vec<Chunk> {
+    let (head, tail) = body.as_bytes().split_at(split);
+    vec![Ok(head.to_vec()), Ok(tail.to_vec())]
+}
+
+fn sse_body(frames: &[Value]) -> String {
+    let frames: Vec<String> = frames
+        .iter()
+        .map(|frame| format!("data: {frame}\n\n"))
+        .collect();
+    frames.concat()
+}
+
+/// Reply with a signed thought and one signed `read_file` call.
+fn signed_tool_reply(step: u64) -> String {
+    sse_body(&[
+        json!({ "responseId": format!("resp_{step}"), "candidates": [{ "content": { "parts": [{
+            "thought": true,
+            "text": format!("Step {step} 東🦀"),
+            "thoughtSignature": format!("thought_sig_{step}")
+        }]}}]}),
+        json!({ "candidates": [{ "finishReason": "STOP", "content": { "parts": [{
+            "functionCall": {
+                "id": format!("call_{step}"), "name": "read_file", "args": { "path": "a.rs" }
+            },
+            "thoughtSignature": format!("call_sig_{step}")
+        }]}}], "usageMetadata": { "promptTokenCount": 3, "candidatesTokenCount": 2 }}),
+    ])
+}
+
+fn reply_signatures(step: u64) -> Vec<String> {
+    vec![format!("thought_sig_{step}"), format!("call_sig_{step}")]
+}
+
+/// Thought signatures in each model message of a request.
+fn signatures_by_reply(body: &Value) -> Vec<Vec<String>> {
+    body["contents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "model")
+        .map(|message| {
+            message["parts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|part| part["thoughtSignature"].as_str().map(ToOwned::to_owned))
+                .collect()
+        })
+        .collect()
+}
+
+/// Messages of a tool loop with `steps` provider steps, and the attachments of the replies.
+async fn run_tool_loop(
+    steps: u64,
+) -> (
+    Vec<HttpBrokerRequest>,
+    Vec<CanonicalMessage>,
+    Vec<ReplayAttachment>,
+    Arc<InMemoryReplayPayloadStore>,
+) {
+    let store = Arc::new(InMemoryReplayPayloadStore::new());
+    let broker = Arc::new(MockHttpBroker::new(
+        (1..=steps)
+            .map(|step| Ok(sse_ok(&signed_tool_reply(step))))
+            .collect(),
+    ));
+    let provider = VertexGeminiProvider::new(stream_config(), broker.clone())
+        .unwrap()
+        .with_replay_store(store.clone());
+
+    let mut messages = vec![first_message()];
+    let mut attachments = Vec::new();
+    for step in 1..=steps {
+        // The runtime gives each provider step its own turn ID.
+        let mut plan = mk_plan(
+            step,
+            "gemini-2.5-pro",
+            messages.clone(),
+            vec![sample_tool("read_file")],
+        );
+        plan.replay_attachments.clone_from(&attachments);
+        let (tx, _rx) = mpsc::channel(32);
+        let reply = provider.stream_turn(plan, tx).await.unwrap();
+        attachments.extend(reply.replay_attachments);
+
+        let call = reply.tool_calls[0].clone();
+        messages.push(mk_msg(
+            2 * step,
+            Some(2 * step - 1),
+            step,
+            MessageRole::Assistant,
+            reply.assistant_content,
+        ));
+        messages.push(mk_msg(
+            2 * step + 1,
+            Some(2 * step),
+            step,
+            MessageRole::Tool,
+            vec![ContentBlock::ToolResult(ToolResultBlock {
+                logical_call_id: call.logical_call_id,
+                provider_call_id: call.provider_call_id,
+                provider_item_id: None,
+                tool_name: call.tool_name,
+                outcome: ToolOutcome::Completed {
+                    output: ToolOutput::text("fn main() {}"),
+                },
+            })],
+        ));
+    }
+    (broker.captured(), messages, attachments, store)
+}
+
+#[tokio::test]
+async fn signed_blocks_stay_with_their_reply_in_a_tool_loop() {
+    let (requests, ..) = run_tool_loop(4).await;
+    assert_eq!(requests.len(), 4);
+    for (replies, request) in (0u64..).zip(&requests) {
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        let expected: Vec<Vec<String>> = (1..=replies).map(reply_signatures).collect();
+        assert_eq!(
+            signatures_by_reply(&body),
+            expected,
+            "after {replies} replies"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_signed_block_never_moves_to_another_reply() {
+    let (_, messages, attachments, store) = run_tool_loop(1).await;
+    for (turn, parent, expected) in [
+        // The turn ID is enough.
+        (1, None, reply_signatures(1)),
+        // Without it, the reply is the child of the last covered entry.
+        (50, Some(1), reply_signatures(1)),
+        // A compaction dropped the reply, and a later one now follows the covered entry.
+        (50, Some(3), Vec::new()),
+    ] {
+        let mut reply = messages[1].clone();
+        reply.turn_id = TurnId::new(turn);
+        reply.parent_entry_id = parent;
+        let mut plan = mk_plan(
+            60,
+            "gemini-2.5-pro",
+            vec![first_message(), reply],
+            Vec::new(),
+        );
+        plan.replay_attachments.clone_from(&attachments);
+        let encoded = encode_vertex_request_with_options(
+            &stream_config(),
+            &plan,
+            &EncodeOptions::new().with_replay_store(store.as_ref()),
+        )
+        .unwrap();
+        assert_eq!(
+            signatures_by_reply(&encoded.body),
+            [expected],
+            "turn {turn}, parent {parent:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn signed_blocks_are_only_replayed_to_their_account_and_model_family() {
+    let (_, messages, attachments, store) = run_tool_loop(1).await;
+    let mut other_account = stream_config();
+    other_account.account_affinity = ProviderAccountAffinity::new("another account").unwrap();
+    for (config, model, is_replayed) in [
+        (stream_config(), "gemini-2.5-pro", true),
+        (stream_config(), "gemini-2.5-pro@001", true),
+        (stream_config(), "gemini-3-pro", false),
+        (other_account, "gemini-2.5-pro", false),
+    ] {
+        let mut plan = mk_plan(2, "gemini-2.5-pro", messages.clone(), Vec::new());
+        model.clone_into(&mut plan.model);
+        plan.replay_attachments.clone_from(&attachments);
+        let encoded = encode_vertex_request_with_options(
+            &config,
+            &plan,
+            &EncodeOptions::new().with_replay_store(store.as_ref()),
+        )
+        .unwrap();
+        let expected = if is_replayed {
+            reply_signatures(1)
+        } else {
+            Vec::new()
+        };
+        assert_eq!(signatures_by_reply(&encoded.body), [expected], "{model}");
+    }
+}
+
+#[tokio::test]
+async fn a_reply_does_not_depend_on_where_the_stream_is_split() {
+    let body = signed_tool_reply(1);
+    let sse = Some("text/event-stream");
+    let (whole, whole_events) = run_chunks(200, sse, vec![Ok(body.clone().into_bytes())]).await;
+    let whole = whole.unwrap();
+    assert_eq!(
+        whole.tool_calls[0].arguments_json,
+        json!({ "path": "a.rs" })
+    );
+    assert!(whole.assistant_content.contains(&ContentBlock::Reasoning {
+        text: "Step 1 東🦀".to_owned(),
+        signature: Some(reply_signatures(1)[0].clone()),
+    }));
+
+    for content_type in [sse, None] {
+        for split in 0..=body.len() {
+            let (result, events) = run_chunks(200, content_type, split_chunks(&body, split)).await;
+            assert_eq!(result.unwrap(), whole, "split at {split}, {content_type:?}");
+            assert_eq!(events, whole_events, "split at {split}, {content_type:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn json_and_error_bodies_are_read_to_the_end() {
+    let json_body = json!({ "candidates": [{
+        "content": { "parts": [{ "text": "Done 東🦀" }] },
+        "finishReason": "STOP"
+    }]})
+    .to_string();
+    for content_type in [Some("application/json"), None] {
+        for split in 0..=json_body.len() {
+            let (result, _) = run_chunks(200, content_type, split_chunks(&json_body, split)).await;
+            assert_eq!(
+                result.unwrap().assistant_content,
+                [ContentBlock::Text {
+                    text: "Done 東🦀".to_owned()
+                }],
+                "split at {split}, {content_type:?}"
+            );
+        }
+    }
+
+    let error_body =
+        json!({ "error": { "status": "UNAVAILABLE", "message": "Try again" } }).to_string();
+    for split in 0..=error_body.len() {
+        // The content type does not matter for an error.
+        let chunks = split_chunks(&error_body, split);
+        let (result, events) = run_chunks(503, Some("text/event-stream"), chunks).await;
+        assert_eq!(
+            result,
+            Err(VertexError::HttpStatus {
+                status: 503,
+                provider_code: Some("UNAVAILABLE".to_owned()),
+                body_excerpt: "Try again".to_owned(),
+            }),
+            "split at {split}"
+        );
+        assert_eq!(events, []);
+    }
+}
+
+#[tokio::test]
+async fn events_arrive_before_the_response_ends() {
+    let body = signed_tool_reply(1);
+    let (head, tail) = body.split_at(body.rfind("data: ").unwrap());
+    let open_turn = || {
+        let chunks = vec![Ok(head.as_bytes().to_vec())];
+        let (provider, sender) = streaming_provider(200, Some("text/event-stream"), chunks);
+        let (tx, rx) = mpsc::channel(32);
+        let turn = tokio::spawn(async move { provider.stream_turn(first_plan(), tx).await });
+        (turn, sender, rx)
+    };
+
+    // The first events are there while the rest of the response is still missing.
+    let (turn, sender, mut events) = open_turn();
+    assert!(matches!(
+        events.recv().await,
+        Some(ProviderEvent::RequestAcknowledged { .. })
+    ));
+    assert_eq!(
+        events.recv().await,
+        Some(ProviderEvent::ReasoningDelta {
+            delta: "Step 1 東🦀".to_owned()
+        })
+    );
+    sender.send(Ok(tail.as_bytes().to_vec())).await.unwrap();
+    drop(sender);
+    let result = turn.await.unwrap().unwrap();
+    assert_eq!(result.finish_reason, ProviderFinishReason::ToolCalls);
+
+    // A cancelled turn stops the transfer.
+    let (turn, sender, mut events) = open_turn();
+    assert!(events.recv().await.is_some());
+    turn.abort();
+    sender.closed().await;
+
+    // A turn whose events nobody reads stops too.
+    let (turn, sender, events) = open_turn();
+    drop(events);
+    sender.closed().await;
+    assert!(matches!(turn.await.unwrap(), Err(SdkError::Cancelled(_))));
+}
+
+#[tokio::test]
+async fn a_broken_or_oversized_stream_fails_after_its_first_events() {
+    let body = signed_tool_reply(1);
+    let (head, _) = body.split_at(body.rfind("data: ").unwrap());
+    let reset = SdkError::Internal("connection reset".to_owned());
+    let chunks = vec![Ok(head.as_bytes().to_vec()), Err(reset.clone())];
+    let (result, events) = run_chunks(200, Some("text/event-stream"), chunks).await;
+    assert_eq!(result, Err(VertexError::Broker(reset)));
+    assert!(events.contains(&ProviderEvent::ReasoningDelta {
+        delta: "Step 1 東🦀".to_owned()
+    }));
+
+    let part = vec![b'z'; MAX_SSE_BODY_BYTES / 2];
+    let chunks = vec![Ok(b"data: ".to_vec()), Ok(part.clone()), Ok(part)];
+    let (result, _) = run_chunks(200, Some("text/event-stream"), chunks).await;
+    assert!(matches!(
+        result,
+        Err(VertexError::Broker(SdkError::Internal(_)))
+    ));
+}
+
+#[tokio::test]
+async fn a_call_signature_stays_with_its_call_when_the_runtime_renumbers_the_calls() {
+    let reply = sse_body(&[
+        json!({ "candidates": [{ "finishReason": "STOP", "content": { "parts": [
+            { "functionCall": { "name": "read_file", "args": { "path": "a.rs" } } },
+            {
+                "functionCall": { "name": "read_file", "args": { "path": "b.rs" } },
+                "thoughtSignature": "sig_b"
+            },
+            { "functionCall": { "name": "read_file", "args": { "path": "c.rs" } } }
+        ]}}]}),
+    ]);
+    let broker = Arc::new(MockHttpBroker::new(vec![Ok(sse_ok(&reply))]));
+    let provider = VertexGeminiProvider::new(stream_config(), broker).unwrap();
+    let (tx, _rx) = mpsc::channel(32);
+    let mut reply = provider.stream_turn(first_plan(), tx).await.unwrap();
+    for (number, block) in (2u64..).zip(&mut reply.assistant_content) {
+        if let ContentBlock::ToolCall(call) = block {
+            call.logical_call_id = LogicalCallId::new(number);
+        }
+    }
+
+    let assistant = mk_msg(
+        2,
+        Some(1),
+        1,
+        MessageRole::Assistant,
+        reply.assistant_content,
+    );
+    let mut plan = mk_plan(
+        2,
+        "gemini-2.5-pro",
+        vec![first_message(), assistant],
+        Vec::new(),
+    );
+    plan.replay_attachments = reply.replay_attachments;
+    let encoded = encode_vertex_request_with_options(
+        provider.config(),
+        &plan,
+        &EncodeOptions::new().with_replay_store(provider.replay_store().as_ref()),
+    )
+    .unwrap();
+    let signatures: Vec<Option<&str>> = encoded.body["contents"][1]["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|part| part["thoughtSignature"].as_str())
+        .collect();
+    assert_eq!(signatures, [None, Some("sig_b"), None]);
+}
+
+#[tokio::test]
+async fn signed_text_and_thoughts_keep_their_position() {
+    let parts = json!([
+        { "text": "First a.rs." },
+        { "thought": true, "text": "Hm", "thoughtSignature": "sig_thought" },
+        { "text": "Then b.rs.", "thoughtSignature": "sig_text" },
+        { "functionCall": { "id": "call_1", "name": "read_file", "args": {} } },
+        { "text": "", "thoughtSignature": "sig_end" }
+    ]);
+    let reply = json!({ "candidates": [{
+        "content": { "parts": parts }, "finishReason": "STOP"
+    }]});
+    let (provider, sender) = streaming_provider(
+        200,
+        Some("application/json"),
+        vec![Ok(reply.to_string().into_bytes())],
+    );
+    drop(sender);
+    let (tx, _rx) = mpsc::channel(32);
+    let reply = provider.stream_turn(first_plan(), tx).await.unwrap();
+    let encode = |content: Vec<ContentBlock>| {
+        let assistant = mk_msg(2, Some(1), 1, MessageRole::Assistant, content);
+        let mut plan = mk_plan(
+            2,
+            "gemini-2.5-pro",
+            vec![first_message(), assistant],
+            Vec::new(),
+        );
+        plan.replay_attachments
+            .clone_from(&reply.replay_attachments);
+        encode_vertex_request_with_options(
+            provider.config(),
+            &plan,
+            &EncodeOptions::new().with_replay_store(provider.replay_store().as_ref()),
+        )
+        .unwrap()
+        .body["contents"][1]["parts"]
+            .clone()
+    };
+    assert_eq!(encode(reply.assistant_content.clone()), parts);
+
+    // A compaction drops the reasoning text, and redaction changes the signed text.
+    let mut content = reply.assistant_content.clone();
+    content.retain(|block| !matches!(block, ContentBlock::Reasoning { .. }));
+    content[1] = ContentBlock::Text {
+        text: "Then [REDACTED].".to_owned(),
+    };
+    let mut expected = parts;
+    expected[2] = json!({ "text": "Then [REDACTED]." });
+    assert_eq!(encode(content), expected);
+}
+
+#[tokio::test]
+async fn a_stream_without_a_finish_reason_is_an_error() {
+    let body = signed_tool_reply(1).replace("\"finishReason\":\"STOP\"", "\"index\":0");
+    let (result, events) =
+        run_chunks(200, Some("text/event-stream"), vec![Ok(body.into_bytes())]).await;
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("ended before `finishReason`"), "{error}");
+    assert!(!events.iter().any(|event| matches!(
+        event,
+        ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_)
+    )));
+}
+
+#[test]
+fn turn_local_recall_goes_next_to_the_last_user_message() {
+    let text = |text: &str| {
+        vec![ContentBlock::Text {
+            text: text.to_owned(),
+        }]
+    };
+    let mut resolver = InMemoryContributionResolver::new();
+    let messages = vec![
+        first_message(),
+        mk_msg(2, Some(1), 1, MessageRole::Assistant, text("Done.")),
+        mk_msg(3, Some(2), 2, MessageRole::User, text("And b.rs?")),
+    ];
+    let mut plan = mk_plan(2, "gemini-2.5-pro", messages, Vec::new());
+    for (id, placement) in [
+        ("memory", PromptRegion::SessionStartMemory),
+        ("recall", PromptRegion::TurnLocalRecall),
+    ] {
+        let content_ref = BlobRef::new(format!("blob:{id}")).unwrap();
+        resolver.insert(content_ref.clone(), id);
+        plan.rendered_contributions.push(InjectionReceipt {
+            injection_id: id.to_owned(),
+            module_digest: ArtifactDigest::sha256_of(b"module"),
+            config_digest: ContentDigest::sha256_of(b"config"),
+            renderer_version: semver::Version::new(1, 0, 0),
+            placement,
+            ordering_key: "a".to_owned(),
+            rendered_content_ref: content_ref,
+            rendered_content_digest: ContentDigest::sha256_of(id.as_bytes()),
+            visibility_scope: ExecutionContextScope::UserGlobal,
+            delivery_state: DeliveryState::Submitted,
+            delivered_at_unix_ms: None,
+        });
+    }
+    let body = encode_vertex_request_with_options(
+        &stream_config(),
+        &plan,
+        &EncodeOptions::new().with_contribution_resolver(&resolver),
+    )
+    .unwrap()
+    .body;
+    let texts: Vec<Option<&str>> = body["contents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|turn| turn["parts"][0]["text"].as_str())
+        .collect();
+    assert_eq!(
+        texts,
+        ["memory", "Read a.rs", "Done.", "recall", "And b.rs?"].map(Some)
+    );
 }

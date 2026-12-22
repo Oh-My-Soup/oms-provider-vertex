@@ -5,6 +5,7 @@ use std::fmt;
 use oms_contracts::{ContractError, LogicalCallId};
 use oms_provider_support::{
     ErrorCodeField, JsonErrorFormat, LogicalCallIdsExhausted, ReplayDigestMismatch,
+    UnresolvedContribution,
 };
 use oms_sdk::SdkError;
 use thiserror::Error;
@@ -82,6 +83,10 @@ pub enum VertexError {
     /// Verbatim `thoughtSignature` or correlation replay payload failed digest verification.
     #[error("replay payload integrity error: {0}")]
     ReplayIntegrityError(String),
+
+    /// A prompt contribution that the request must contain has no stored text.
+    #[error(transparent)]
+    UnresolvedContribution(#[from] UnresolvedContribution),
 
     /// JSON encoding or decoding failure.
     #[error("JSON codec error: {0}")]

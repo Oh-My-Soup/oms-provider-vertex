@@ -6,24 +6,24 @@ use std::{collections::BTreeMap, fmt, sync::Arc};
 
 use async_trait::async_trait;
 use oms_contracts::{
-    HttpBrokerRequest, LogicalCallId, ProjectionConstraints, ProviderEvent, ProviderRequestPlan,
-    ProviderTurnResult, ReplayMode,
+    CredentialScope, HttpBrokerRequest, LogicalCallId, ProjectionConstraints, ProviderEvent,
+    ProviderRequestPlan, ProviderTurnResult, ReplayMode,
 };
-use oms_provider_support::{ProjectionOutline, estimate_plan_tokens};
+use oms_provider_support::{ProjectionOutline, ResponseBody, estimate_plan_tokens};
 use oms_sdk::{HttpCredentialBroker, Provider, SdkError};
 use tokio::sync::mpsc;
 
 use crate::{
     config::{
-        Clock, EpochProvider, LogicalCallIdAllocator, PROVIDER_ID, StaticEpochProvider,
-        SystemClock, VertexGeminiConfig, VertexServiceTier,
+        Clock, EpochProvider, LogicalCallIdAllocator, PROVIDER_ID, PROVIDER_MODULE_ID,
+        StaticEpochProvider, SystemClock, VertexGeminiConfig, VertexServiceTier,
     },
     encode::{
-        ContributionResolver, EncodeOptions, EncodedVertexRequest,
+        ContributionResolver, EncodeOptions, EncodedVertexRequest, effective_model,
         encode_vertex_request_with_options,
     },
     error::{ERROR_FORMAT, VertexError},
-    parse::{ParseContext, is_sse_response, parse_vertex_body, parse_vertex_stream},
+    parse::{ParseContext, VertexSseParser, parse_vertex_body},
     replay::{InMemoryReplayPayloadStore, ReplayPayloadStore},
 };
 
@@ -159,6 +159,10 @@ impl VertexGeminiProvider {
             secret_handle: Some(self.config.secret_handle.clone()),
             credential_header: Some("authorization".to_owned()),
             credential_prefix: Some("Bearer ".to_owned()),
+            credential_scope: Some(CredentialScope {
+                provider_instance: PROVIDER_MODULE_ID.to_owned(),
+                account: self.config.account_affinity.clone(),
+            }),
             redirect_policy: self.config.redirect_policy.clone(),
             timeout_ms: self.config.timeout_ms,
             lease_epoch: epochs.lease_epoch,
@@ -174,7 +178,9 @@ impl VertexGeminiProvider {
         &self,
         plan: &ProviderRequestPlan,
     ) -> ProjectionConstraints {
-        let compat_key = self.config.compatibility_key();
+        let compat_key = self
+            .config
+            .compatibility_key_for_model(effective_model(&self.config, plan));
         let mut outline = ProjectionOutline::with_positional_results(&plan.messages);
         outline.protect_attachments(plan.replay_attachments.iter().filter(|att| {
             att.compatibility_key == compat_key && att.replay_mode == ReplayMode::SignedBlock
@@ -211,16 +217,19 @@ impl VertexGeminiProvider {
         let encoded = encode_vertex_request_with_options(&self.config, &plan, &encode_opts)?;
         let http_req = self.build_http_request(&encoded)?;
 
-        let http_resp = self
+        let response = self
             .http_broker
-            .execute_http(http_req)
+            .execute_http_stream(http_req)
             .await
             .map_err(VertexError::Broker)?;
+        let mut body = ResponseBody::new(response);
+        let status = body.status();
 
-        if !(200..300).contains(&http_resp.status) {
-            let (provider_code, body_excerpt) = ERROR_FORMAT.read_http_error(&http_resp.body);
+        if !(200..300).contains(&status) {
+            let (provider_code, body_excerpt) =
+                ERROR_FORMAT.read_http_error(&body.read_error_body().await);
             return Err(VertexError::HttpStatus {
-                status: http_resp.status,
+                status,
                 provider_code,
                 body_excerpt,
             });
@@ -234,25 +243,31 @@ impl VertexGeminiProvider {
             now_unix_ms: self.clock.now_unix_ms(),
         };
 
-        if is_sse_response(&http_resp.headers, &http_resp.body) {
-            parse_vertex_stream(
-                &http_resp.body,
+        let replay_store = Some(self.replay_store.as_ref());
+        if !body.is_sse().await.map_err(VertexError::Broker)? {
+            let json = body.read_to_end().await.map_err(VertexError::Broker)?;
+            return parse_vertex_body(
+                &json,
                 &parse_ctx,
                 &self.logical_call_ids,
-                Some(self.replay_store.as_ref()),
+                replay_store,
                 &event_tx,
             )
-            .await
-        } else {
-            parse_vertex_body(
-                &http_resp.body,
-                &parse_ctx,
-                &self.logical_call_ids,
-                Some(self.replay_store.as_ref()),
-                &event_tx,
-            )
-            .await
+            .await;
         }
+
+        let mut parser = VertexSseParser::default();
+        while let Some(chunk) = body.next_chunk().await.map_err(VertexError::Broker)? {
+            if parser
+                .push_chunk(&chunk, &parse_ctx, &self.logical_call_ids, &event_tx)
+                .await?
+            {
+                break;
+            }
+        }
+        parser
+            .finish(&parse_ctx, &self.logical_call_ids, replay_store, &event_tx)
+            .await
     }
 }
 
