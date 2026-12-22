@@ -2,7 +2,7 @@
 //! verbatim `thoughtSignature` capture, safety/recitation/prohibited-content isolation,
 //! `usageMetadata` extraction, and RFC-0001 B4 explicit/positional function-call correlation.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
 use oms_contracts::{
     ContentBlock, ContentDigest, ExecutionOwner, LogicalCallId, ModuleId,
@@ -10,18 +10,19 @@ use oms_contracts::{
     ProviderTurnResult, ReplayAttachment, ReplayCompatibilityKey, ReplayMode, TokenUsage,
     ToolCallSpec, TurnId,
 };
+pub use oms_provider_support::is_sse_response;
+use oms_provider_support::{SseDecoder, SseUtf8Error, scrub_error_label, scrub_error_message};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use crate::{
     config::{LogicalCallIdAllocator, PROVIDER_MODULE_ID},
-    error::{MalformedCorrelationKind, VertexError},
+    error::{ERROR_FORMAT, MalformedCorrelationKind, VertexError},
     replay::{
         ReplayPayloadStore, VertexCallCorrelation, VertexCorrelationPayload,
         VertexSignedBlocksPayload, VertexSignedPartKind, VertexSignedPartRecord,
         store_verified_payload,
     },
-    scrub::{scrub_error_label, scrub_error_message},
 };
 
 /// Contextual metadata needed to mint durable [`ReplayAttachment`]s during Vertex response parsing.
@@ -32,26 +33,6 @@ pub struct ParseContext {
     pub base_projection_digest: ContentDigest,
     pub compatibility_key: ReplayCompatibilityKey,
     pub now_unix_ms: u64,
-}
-
-/// Determine whether an HTTP response should be parsed as Server-Sent Events (SSE)
-/// versus non-streaming JSON (single object or JSON chunk array).
-pub fn is_sse_response(headers: &BTreeMap<String, String>, body: &[u8]) -> bool {
-    for (name, value) in headers {
-        if name.eq_ignore_ascii_case("content-type") {
-            let lower = value.to_ascii_lowercase();
-            if lower.contains("text/event-stream") {
-                return true;
-            }
-            if lower.contains("application/json") {
-                return false;
-            }
-        }
-    }
-    let rest = body.trim_ascii_start();
-    !rest.starts_with(b"{")
-        && !rest.starts_with(b"[")
-        && (rest.starts_with(b"data:") || rest.starts_with(b"event:") || rest.starts_with(b":"))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,13 +76,12 @@ struct StreamAccumulator {
 
 /// Incremental byte-buffered SSE parser for Vertex AI Gemini `streamGenerateContent?alt=sse`.
 ///
-/// Buffers raw network bytes up to ASCII newline (`\n`) boundaries before decoding UTF-8,
+/// Buffers raw network bytes up to line ending boundaries before decoding UTF-8,
 /// guaranteeing lossless decoding even when multi-byte UTF-8 characters are split right
 /// across consecutive network frames or SSE chunks.
 #[derive(Debug, Default)]
 pub struct VertexSseParser {
-    pending_line_bytes: Vec<u8>,
-    current_data_lines: Vec<String>,
+    decoder: SseDecoder,
     acc: StreamAccumulator,
     done: bool,
 }
@@ -125,33 +105,12 @@ impl VertexSseParser {
             return Ok(self.done);
         }
 
-        self.pending_line_bytes.extend_from_slice(chunk);
-
-        let mut cursor = 0usize;
-        while let Some(raw_line) = self
-            .pending_line_bytes
-            .get(cursor..)
-            .and_then(|rest| rest.split_inclusive(|&byte| byte == b'\n').next())
-            .and_then(|segment| segment.strip_suffix(b"\n"))
-        {
-            let line_bytes = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
-            let line = std::str::from_utf8(line_bytes)
-                .map_err(|error| {
-                    VertexError::MalformedResponse(format!(
-                        "Vertex SSE line is not valid UTF-8: {error}"
-                    ))
-                })?
-                .to_owned();
-            cursor += raw_line.len() + 1;
-
-            if self.process_line(&line, ctx, id_alloc, event_tx).await? {
+        self.decoder.push(chunk);
+        while let Some(frame) = self.decoder.next_frame().map_err(sse_utf8_error)? {
+            if process_sse_data(&frame.data, &mut self.acc, ctx, id_alloc, event_tx).await? {
                 self.done = true;
                 break;
             }
-        }
-
-        if cursor > 0 {
-            self.pending_line_bytes.drain(..cursor);
         }
         Ok(self.done)
     }
@@ -165,28 +124,10 @@ impl VertexSseParser {
         replay_store: Option<&dyn ReplayPayloadStore>,
         event_tx: &mpsc::Sender<ProviderEvent>,
     ) -> Result<ProviderTurnResult, VertexError> {
-        if !self.done && !self.pending_line_bytes.is_empty() {
-            let mut tail = std::mem::take(&mut self.pending_line_bytes);
-            if tail.ends_with(b"\r") {
-                tail.pop();
+        if !self.done {
+            if let Some(frame) = self.decoder.finish().map_err(sse_utf8_error)? {
+                process_sse_data(&frame.data, &mut self.acc, ctx, id_alloc, event_tx).await?;
             }
-            let line = std::str::from_utf8(&tail).map_err(|error| {
-                VertexError::MalformedResponse(format!(
-                    "trailing Vertex SSE line is not valid UTF-8: {error}"
-                ))
-            })?;
-            let _ = self.process_line(line, ctx, id_alloc, event_tx).await?;
-        }
-
-        if !self.done && !self.current_data_lines.is_empty() {
-            let _ = process_sse_data(
-                std::mem::take(&mut self.current_data_lines),
-                &mut self.acc,
-                ctx,
-                id_alloc,
-                event_tx,
-            )
-            .await?;
         }
 
         if !self.acc.seen_any_chunk {
@@ -197,47 +138,14 @@ impl VertexSseParser {
 
         finalize_turn(self.acc, ctx, replay_store, event_tx).await
     }
+}
 
-    async fn process_line(
-        &mut self,
-        line: &str,
-        ctx: &ParseContext,
-        id_alloc: &LogicalCallIdAllocator,
-        event_tx: &mpsc::Sender<ProviderEvent>,
-    ) -> Result<bool, VertexError> {
-        if line.is_empty() {
-            if !self.current_data_lines.is_empty() {
-                return process_sse_data(
-                    std::mem::take(&mut self.current_data_lines),
-                    &mut self.acc,
-                    ctx,
-                    id_alloc,
-                    event_tx,
-                )
-                .await;
-            }
-            return Ok(false);
-        }
-
-        if line.starts_with(':') {
-            return Ok(false);
-        }
-
-        if line.contains('\r') {
-            for subline in line.split('\r') {
-                if Box::pin(self.process_line(subline, ctx, id_alloc, event_tx)).await? {
-                    return Ok(true);
-                }
-            }
-            return Ok(false);
-        }
-
-        if let Some(rest) = line.strip_prefix("data:") {
-            self.current_data_lines
-                .push(rest.strip_prefix(' ').unwrap_or(rest).to_owned());
-        }
-        Ok(false)
-    }
+fn sse_utf8_error(error: SseUtf8Error) -> VertexError {
+    let prefix = if error.in_last_line { "trailing " } else { "" };
+    VertexError::MalformedResponse(format!(
+        "{prefix}Vertex SSE line is not valid UTF-8: {}",
+        error.line_error
+    ))
 }
 
 /// Parse a Vertex AI Gemini `streamGenerateContent?alt=sse` stream from arbitrary byte chunks
@@ -277,14 +185,13 @@ pub async fn parse_vertex_stream(
 }
 
 async fn process_sse_data(
-    data_lines: Vec<String>,
+    data: &str,
     acc: &mut StreamAccumulator,
     ctx: &ParseContext,
     id_alloc: &LogicalCallIdAllocator,
     event_tx: &mpsc::Sender<ProviderEvent>,
 ) -> Result<bool, VertexError> {
-    let raw = data_lines.join("\n");
-    let trimmed = raw.trim();
+    let trimmed = data.trim();
     if trimmed.is_empty() {
         return Ok(false);
     }
@@ -352,7 +259,7 @@ async fn ingest_chunk(
     acc.seen_any_chunk = true;
 
     if let Some(err_obj) = chunk.get("error").filter(|error| !error.is_null()) {
-        let (code, message) = extract_error_fields(Some(err_obj), "Google Vertex AI API error");
+        let (code, message) = ERROR_FORMAT.read_error(Some(err_obj), "Google Vertex AI API error");
         return Err(VertexError::ProviderResponseFailed { code, message });
     }
 
@@ -704,7 +611,7 @@ async fn finalize_turn(
                             VertexError::MalformedNativeCorrelation {
                                 kind: MalformedCorrelationKind::EmptyExplicitCallId,
                                 logical_call_ids: vec![logical_call_id],
-                                native_call_id: Some(trimmed.to_owned()),
+                                native_call_id: Some(scrub_error_label(trimmed)),
                                 detail: format!("invalid explicit functionCall.id: {error}"),
                             }
                         })?)
@@ -808,7 +715,7 @@ fn validate_function_call_batch(parts: &[PartState]) -> Result<(), VertexError> 
                 logical_call_ids: vec![*logical_call_id],
                 native_call_id: match explicit_id {
                     ExplicitIdField::Explicit(id) if !id.trim().is_empty() => {
-                        Some(id.trim().to_owned())
+                        Some(scrub_error_label(id.trim()))
                     }
                     _ => None,
                 },
@@ -835,7 +742,7 @@ fn validate_function_call_batch(parts: &[PartState]) -> Result<(), VertexError> 
                 return Err(VertexError::MalformedNativeCorrelation {
                     kind: MalformedCorrelationKind::EmptyExplicitCallId,
                     logical_call_ids: vec![*logical_call_id],
-                    native_call_id: Some(trimmed.to_owned()),
+                    native_call_id: Some(scrub_error_label(trimmed)),
                     detail: format!(
                         "functionCall `{}` ({logical_call_id}) supplied invalid explicit id: {err}",
                         scrub_error_label(raw_name)
@@ -859,7 +766,7 @@ fn validate_function_call_batch(parts: &[PartState]) -> Result<(), VertexError> 
                 return Err(VertexError::MalformedNativeCorrelation {
                     kind: MalformedCorrelationKind::DuplicateExplicitCallId,
                     logical_call_ids: logical_ids.clone(),
-                    native_call_id: Some(native_id.clone()),
+                    native_call_id: Some(scrub_error_label(&native_id)),
                     detail: format!(
                         "duplicate explicit Vertex functionCall.id `{}` across {} calls ({:?}); batch rejected before execution",
                         scrub_error_label(&native_id),
@@ -1009,27 +916,6 @@ fn parse_usage_metadata(val: &Value) -> Option<TokenUsage> {
         cached_input_tokens: cached,
         reasoning_tokens: thoughts,
     })
-}
-
-fn extract_error_fields(err_val: Option<&Value>, default_msg: &str) -> (Option<String>, String) {
-    let Some(val) = err_val else {
-        return (None, default_msg.to_owned());
-    };
-    let code = val
-        .get("status")
-        .and_then(Value::as_str)
-        .map(scrub_error_label)
-        .or_else(|| {
-            val.get("code")
-                .and_then(Value::as_i64)
-                .map(|n| n.to_string())
-        });
-    let message = val
-        .get("message")
-        .and_then(Value::as_str)
-        .filter(|text| !text.trim().is_empty())
-        .map_or_else(|| default_msg.to_owned(), scrub_error_message);
-    (code, message)
 }
 
 async fn ensure_acknowledged(

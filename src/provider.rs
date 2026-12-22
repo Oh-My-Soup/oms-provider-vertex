@@ -2,20 +2,15 @@
 //! strictly over the brokered [`oms_sdk::HttpCredentialBroker`] boundary
 //! (RFC-0001 v5 §4.3, §4.4 Slot 1, R9–R11, R19, B4, B5).
 
-use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    fmt,
-    sync::Arc,
-};
+use std::{collections::BTreeMap, fmt, sync::Arc};
 
 use async_trait::async_trait;
 use oms_contracts::{
-    ContentBlock, ExecutionOwner, HttpBrokerRequest, LogicalCallId, MessageRole,
-    ProjectionConstraints, ProviderEvent, ProviderRequestPlan, ProviderTurnResult, ReplayMode,
-    SpanRange,
+    HttpBrokerRequest, LogicalCallId, ProjectionConstraints, ProviderEvent, ProviderRequestPlan,
+    ProviderTurnResult, ReplayMode,
 };
+use oms_provider_support::{ProjectionOutline, estimate_plan_tokens};
 use oms_sdk::{HttpCredentialBroker, Provider, SdkError};
-use serde_json::Value;
 use tokio::sync::mpsc;
 
 use crate::{
@@ -27,10 +22,9 @@ use crate::{
         ContributionResolver, EncodeOptions, EncodedVertexRequest,
         encode_vertex_request_with_options,
     },
-    error::VertexError,
+    error::{ERROR_FORMAT, VertexError},
     parse::{ParseContext, is_sse_response, parse_vertex_body, parse_vertex_stream},
     replay::{InMemoryReplayPayloadStore, ReplayPayloadStore},
-    scrub::{scrub_error_label, scrub_error_message, scrub_raw_body_excerpt},
 };
 
 /// Google Vertex AI Gemini streaming provider (OMS v2 Slot 1).
@@ -180,252 +174,27 @@ impl VertexGeminiProvider {
         &self,
         plan: &ProviderRequestPlan,
     ) -> ProjectionConstraints {
-        let messages = &plan.messages;
         let compat_key = self.config.compatibility_key();
-
-        let mut atomic_exchange_groups: Vec<Vec<u64>> = Vec::new();
-        let mut entry_to_group_idx: HashMap<u64, usize> = HashMap::new();
-        let mut call_logical_to_group: HashMap<LogicalCallId, usize> = HashMap::new();
-        let mut call_native_to_group: HashMap<String, usize> = HashMap::new();
-        let mut active_call_group: Option<usize> = None;
-
-        for msg in messages {
-            if msg.role == MessageRole::Assistant {
-                let host_calls: Vec<_> = msg
-                    .content
-                    .iter()
-                    .filter_map(|block| match block {
-                        ContentBlock::ToolCall(spec)
-                            if spec.execution_owner == ExecutionOwner::Host =>
-                        {
-                            Some(spec)
-                        }
-                        _ => None,
-                    })
-                    .collect();
-
-                if host_calls.is_empty() {
-                    active_call_group = None;
-                } else {
-                    let group_idx = atomic_exchange_groups.len();
-                    atomic_exchange_groups.push(vec![msg.entry_id]);
-                    entry_to_group_idx.insert(msg.entry_id, group_idx);
-                    active_call_group = Some(group_idx);
-                    for spec in host_calls {
-                        call_logical_to_group.insert(spec.logical_call_id, group_idx);
-                        if let Some(ref native_id) = spec.provider_call_id {
-                            call_native_to_group.insert(native_id.as_str().to_owned(), group_idx);
-                        }
-                    }
-                }
-            } else {
-                let mut matched_groups: BTreeSet<usize> = BTreeSet::new();
-                for block in &msg.content {
-                    if let ContentBlock::ToolResult(res) = block {
-                        if let Some(&g_idx) = call_logical_to_group.get(&res.logical_call_id) {
-                            matched_groups.insert(g_idx);
-                        } else if let Some(ref native_id) = res.provider_call_id {
-                            if let Some(&g_idx) = call_native_to_group.get(native_id.as_str()) {
-                                matched_groups.insert(g_idx);
-                            }
-                        } else if let Some(g_idx) = active_call_group {
-                            matched_groups.insert(g_idx);
-                        }
-                    }
-                }
-                for g_idx in matched_groups {
-                    if let Some(group) = atomic_exchange_groups.get_mut(g_idx) {
-                        if !group.contains(&msg.entry_id) {
-                            group.push(msg.entry_id);
-                        }
-                        entry_to_group_idx.insert(msg.entry_id, g_idx);
-                    }
-                }
-                if msg.role != MessageRole::Tool {
-                    active_call_group = None;
-                }
-            }
-        }
-
-        let mut protected_spans: Vec<SpanRange> = Vec::new();
-        let mut protected_indices: HashSet<usize> = HashSet::new();
-
-        let entry_to_index: HashMap<u64, usize> = messages
-            .iter()
-            .enumerate()
-            .map(|(i, msg)| (msg.entry_id, i))
-            .collect();
-
-        let mut leading_sys_end: Option<usize> = None;
-        for (idx, msg) in messages.iter().enumerate() {
-            if matches!(msg.role, MessageRole::System | MessageRole::Developer) {
-                leading_sys_end = Some(idx);
-                protected_indices.insert(idx);
-            } else {
-                break;
-            }
-        }
-        if let Some((first_msg, end_msg)) =
-            leading_sys_end.and_then(|end_idx| messages.first().zip(messages.get(end_idx)))
-        {
-            push_unique_span(
-                &mut protected_spans,
-                SpanRange {
-                    start_entry: first_msg.entry_id,
-                    end_entry: end_msg.entry_id,
-                },
-            );
-        }
-
-        for att in &plan.replay_attachments {
-            if att.compatibility_key == compat_key && att.replay_mode == ReplayMode::SignedBlock {
-                if let (Some(&first), Some(&last)) =
-                    (att.covered_entries.first(), att.covered_entries.last())
-                {
-                    push_unique_span(
-                        &mut protected_spans,
-                        SpanRange {
-                            start_entry: first,
-                            end_entry: last,
-                        },
-                    );
-                    for entry_id in &att.covered_entries {
-                        if let Some(&idx) = entry_to_index.get(entry_id) {
-                            protected_indices.insert(idx);
-                        }
-                    }
-                }
-            }
-        }
-
-        for (idx, msg) in messages.iter().enumerate() {
-            if msg.role == MessageRole::Assistant
-                && msg.content.iter().any(|block| {
-                    matches!(
-                        block,
-                        ContentBlock::Reasoning {
-                            signature: Some(sig),
-                            ..
-                        } if !sig.is_empty()
-                    )
-                })
-            {
-                protected_indices.insert(idx);
-                push_unique_span(
-                    &mut protected_spans,
-                    SpanRange {
-                        start_entry: msg.entry_id,
-                        end_entry: msg.entry_id,
-                    },
-                );
-            }
-        }
-
-        if let Some(last_msg) = messages.last() {
-            if let Some(&g_idx) = entry_to_group_idx.get(&last_msg.entry_id) {
-                if let Some(group) = atomic_exchange_groups.get(g_idx) {
-                    if let (Some(&first), Some(&last)) = (group.first(), group.last()) {
-                        push_unique_span(
-                            &mut protected_spans,
-                            SpanRange {
-                                start_entry: first,
-                                end_entry: last,
-                            },
-                        );
-                        for entry_id in group {
-                            if let Some(&idx) = entry_to_index.get(entry_id) {
-                                protected_indices.insert(idx);
-                            }
-                        }
-                    }
-                }
-            } else {
-                let last_idx = messages.len() - 1;
-                if protected_indices.insert(last_idx) {
-                    push_unique_span(
-                        &mut protected_spans,
-                        SpanRange {
-                            start_entry: last_msg.entry_id,
-                            end_entry: last_msg.entry_id,
-                        },
-                    );
-                }
-            }
-        }
-
-        let mut warm_boundaries: BTreeSet<u32> = BTreeSet::new();
-        let mut cacheable_positions: BTreeSet<u32> = BTreeSet::new();
-
-        if let Some(end_idx) = leading_sys_end {
-            let pos = u32::try_from(end_idx).unwrap_or(u32::MAX);
-            warm_boundaries.insert(pos);
-            cacheable_positions.insert(pos);
-        }
-
-        for group in &atomic_exchange_groups {
-            if let Some(last_entry_id) = group.last() {
-                if let Some(&idx) = entry_to_index.get(last_entry_id) {
-                    let pos = u32::try_from(idx).unwrap_or(u32::MAX);
-                    warm_boundaries.insert(pos);
-                    cacheable_positions.insert(pos);
-                }
-            }
-        }
-
-        for (idx, msg) in messages.iter().enumerate() {
-            if msg.role == MessageRole::Assistant && !entry_to_group_idx.contains_key(&msg.entry_id)
-            {
-                let pos = u32::try_from(idx).unwrap_or(u32::MAX);
-                warm_boundaries.insert(pos);
-                cacheable_positions.insert(pos);
-            }
-        }
-
-        let mut permitted_rewrite_regions: Vec<SpanRange> = Vec::new();
-        let mut region_start: Option<u64> = None;
-        let mut region_end: Option<u64> = None;
-
-        for (idx, msg) in messages.iter().enumerate() {
-            if protected_indices.contains(&idx) {
-                if let (Some(start_entry), Some(end_entry)) =
-                    (region_start.take(), region_end.take())
-                {
-                    permitted_rewrite_regions.push(SpanRange {
-                        start_entry,
-                        end_entry,
-                    });
-                }
-            } else {
-                if region_start.is_none() {
-                    region_start = Some(msg.entry_id);
-                }
-                region_end = Some(msg.entry_id);
-            }
-        }
-        if let (Some(start_entry), Some(end_entry)) = (region_start, region_end) {
-            permitted_rewrite_regions.push(SpanRange {
-                start_entry,
-                end_entry,
-            });
-        }
-
-        let estimated_input_cost = estimate_plan_token_cost(&self.config, plan);
-
-        ProjectionConstraints {
-            protected_spans,
-            atomic_exchange_groups,
-            cacheable_block_positions: cacheable_positions.into_iter().collect(),
-            warm_prefix_boundaries: warm_boundaries.into_iter().collect(),
-            permitted_rewrite_regions,
-            native_replay_requirements: vec![
-                "preserve_atomic_function_call_response_pairs".to_owned(),
-                "preserve_canonical_function_response_order".to_owned(),
-                "preserve_verbatim_thought_signatures".to_owned(),
-                "reject_empty_function_names_and_colliding_explicit_ids".to_owned(),
-                "isolate_safety_recitation_prohibited_blocks_from_replay".to_owned(),
+        let mut outline = ProjectionOutline::with_positional_results(&plan.messages);
+        outline.protect_attachments(plan.replay_attachments.iter().filter(|att| {
+            att.compatibility_key == compat_key && att.replay_mode == ReplayMode::SignedBlock
+        }));
+        outline.protect_signed_reasoning();
+        outline.mark_exchange_ends();
+        outline.into_constraints(
+            &[
+                "preserve_atomic_function_call_response_pairs",
+                "preserve_canonical_function_response_order",
+                "preserve_verbatim_thought_signatures",
+                "reject_empty_function_names_and_colliding_explicit_ids",
+                "isolate_safety_recitation_prohibited_blocks_from_replay",
             ],
-            estimated_input_cost,
-        }
+            estimate_plan_tokens(
+                plan,
+                self.config.system_instruction_override.as_deref(),
+                true,
+            ),
+        )
     }
 
     /// Execute a streaming provider turn returning the strongly typed [`VertexError`].
@@ -449,7 +218,7 @@ impl VertexGeminiProvider {
             .map_err(VertexError::Broker)?;
 
         if !(200..300).contains(&http_resp.status) {
-            let (provider_code, body_excerpt) = parse_http_error_excerpt(&http_resp.body);
+            let (provider_code, body_excerpt) = ERROR_FORMAT.read_http_error(&http_resp.body);
             return Err(VertexError::HttpStatus {
                 status: http_resp.status,
                 provider_code,
@@ -509,88 +278,4 @@ impl Provider for VertexGeminiProvider {
             .await
             .map_err(SdkError::from)
     }
-}
-
-fn push_unique_span(spans: &mut Vec<SpanRange>, span: SpanRange) {
-    if !spans.contains(&span) {
-        spans.push(span);
-    }
-}
-
-fn estimate_plan_token_cost(config: &VertexGeminiConfig, plan: &ProviderRequestPlan) -> u64 {
-    let mut total_bytes: u64 = 0;
-
-    if let Some(ref sys) = config.system_instruction_override {
-        total_bytes = total_bytes.saturating_add(sys.len() as u64);
-    }
-
-    for msg in &plan.messages {
-        for block in &msg.content {
-            match block {
-                ContentBlock::Text { text } | ContentBlock::Reasoning { text, .. } => {
-                    total_bytes = total_bytes.saturating_add(text.len() as u64);
-                }
-                ContentBlock::ToolCall(spec) => {
-                    total_bytes = total_bytes.saturating_add(spec.tool_name.len() as u64);
-                    if let Ok(json) = serde_json::to_string(&spec.arguments_json) {
-                        total_bytes = total_bytes.saturating_add(json.len() as u64);
-                    }
-                }
-                ContentBlock::ToolResult(res) => {
-                    total_bytes = total_bytes.saturating_add(res.tool_name.len() as u64);
-                    if let Ok(json) = serde_json::to_string(&res.outcome) {
-                        total_bytes = total_bytes.saturating_add(json.len() as u64);
-                    }
-                }
-                ContentBlock::ImageRef { media_type, .. } => {
-                    total_bytes = total_bytes.saturating_add(media_type.len() as u64 + 64);
-                }
-                ContentBlock::ArtifactRef {
-                    media_type, label, ..
-                } => {
-                    total_bytes = total_bytes.saturating_add(media_type.len() as u64);
-                    if let Some(label) = label {
-                        total_bytes = total_bytes.saturating_add(label.len() as u64);
-                    }
-                }
-                ContentBlock::Redacted { reason, .. } => {
-                    total_bytes = total_bytes.saturating_add(reason.len() as u64);
-                }
-            }
-        }
-    }
-
-    for tool in &plan.tools {
-        total_bytes = total_bytes
-            .saturating_add(tool.tool_id.len() as u64)
-            .saturating_add(tool.description.len() as u64);
-        if let Ok(json) = serde_json::to_string(&tool.input_schema_json) {
-            total_bytes = total_bytes.saturating_add(json.len() as u64);
-        }
-    }
-
-    total_bytes.saturating_add(3) / 4
-}
-
-fn parse_http_error_excerpt(body: &[u8]) -> (Option<String>, String) {
-    const MAX_JSON_ERROR_BYTES: usize = 256 * 1024;
-    if body.len() <= MAX_JSON_ERROR_BYTES {
-        if let Ok(val) = serde_json::from_slice::<Value>(body) {
-            if let Some(err) = val.get("error") {
-                let code = err
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .map(scrub_error_label)
-                    .or_else(|| {
-                        err.get("code")
-                            .and_then(Value::as_i64)
-                            .map(|n| n.to_string())
-                    });
-                if let Some(msg) = err.get("message").and_then(Value::as_str) {
-                    return (code, scrub_error_message(msg));
-                }
-            }
-        }
-    }
-    (None, scrub_raw_body_excerpt(body))
 }

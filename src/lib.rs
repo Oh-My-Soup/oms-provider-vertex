@@ -33,7 +33,6 @@ pub mod error;
 pub mod parse;
 pub mod provider;
 pub mod replay;
-mod scrub;
 
 pub use config::{
     AtomicEpochProvider, Clock, DEFAULT_COMPAT_CLASS, DEFAULT_ENCODING_REV, DEFAULT_TIMEOUT_MS,

@@ -13,14 +13,17 @@
 //!   `functionResponse` parts ordered strictly in canonical `functionCall` order (supporting
 //!   both explicit `functionCall.id` and positional id-less Gemini correlation!).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use oms_contracts::{
-    BlobRef, CanonicalMessage, ContentBlock, ContentDigest, ExecutionOwner, InjectionReceipt,
-    LogicalCallId, MessageRole, PromptRegion, ProviderCallId, ProviderRequestPlan,
-    ReplayCompatibilityKey, ReplayMode, ToolCallSpec, ToolDescriptor, ToolOutcome, ToolResultBlock,
-    TurnId,
+    CanonicalMessage, ContentBlock, ContentDigest, ExecutionOwner, LogicalCallId, MessageRole,
+    ProviderCallId, ProviderRequestPlan, ReplayCompatibilityKey, ReplayMode, ToolCallSpec,
+    ToolDescriptor, ToolOutcome, ToolResultBlock, TurnId,
 };
+use oms_provider_support::{
+    collect_contributions, plain_text, projection_digest, scrub_error_label,
+};
+pub use oms_sdk::{ContributionResolver, InMemoryContributionResolver};
 use serde_json::{Map, Value, json};
 
 use crate::{
@@ -32,34 +35,6 @@ use crate::{
         load_verified_payload,
     },
 };
-
-/// Optional resolver for frozen [`InjectionReceipt`] payload bytes not already inlined
-/// inside [`ProviderRequestPlan::messages`].
-pub trait ContributionResolver: Send + Sync {
-    fn resolve_contribution(&self, receipt: &InjectionReceipt) -> Option<String>;
-}
-
-/// Simple in-memory [`ContributionResolver`] keyed by [`BlobRef`].
-#[derive(Debug, Default, Clone)]
-pub struct InMemoryContributionResolver {
-    blobs: BTreeMap<BlobRef, String>,
-}
-
-impl InMemoryContributionResolver {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn insert(&mut self, blob_ref: BlobRef, rendered_text: impl Into<String>) {
-        self.blobs.insert(blob_ref, rendered_text.into());
-    }
-}
-
-impl ContributionResolver for InMemoryContributionResolver {
-    fn resolve_contribution(&self, receipt: &InjectionReceipt) -> Option<String> {
-        self.blobs.get(&receipt.rendered_content_ref).cloned()
-    }
-}
 
 /// Options controlling Vertex request encoding (contribution lookup & verbatim replay store).
 #[derive(Default)]
@@ -128,103 +103,21 @@ pub fn compute_projection_digest(
     plan: &ProviderRequestPlan,
     covered_entries: &[u64],
 ) -> ContentDigest {
-    let compat_key = config.compatibility_key();
-    let model = effective_model(config, plan);
-
-    let msg_by_id: HashMap<u64, &CanonicalMessage> = plan
-        .messages
-        .iter()
-        .map(|msg| (msg.entry_id, msg))
-        .collect();
-
-    let covered_msgs: Vec<Value> = covered_entries
-        .iter()
-        .filter_map(|id| msg_by_id.get(id))
-        .map(|msg| {
-            let receipt_fingerprints: Vec<Value> = msg
-                .injection_receipts
-                .iter()
-                .map(receipt_immutable_fingerprint)
-                .collect();
-            json!({
-                "entry_id": msg.entry_id,
-                "parent_entry_id": msg.parent_entry_id,
-                "role": msg.role,
-                "content": msg.content,
-                "receipts": receipt_fingerprints,
-            })
-        })
-        .collect();
-
-    let tools_fingerprint: Vec<Value> = plan
-        .tools
-        .iter()
-        .map(|tool| {
-            json!({
-                "tool_id": tool.tool_id,
-                "description": tool.description,
-                "input_schema_json": tool.input_schema_json,
-            })
-        })
-        .collect();
-
-    let mut prefix_receipts: Vec<&InjectionReceipt> = plan
-        .rendered_contributions
-        .iter()
-        .filter(|receipt| {
-            matches!(
-                receipt.placement,
-                PromptRegion::SystemInstructions
-                    | PromptRegion::ToolDefs
-                    | PromptRegion::SessionStartMemory
-                    | PromptRegion::CompactionEpoch
-            )
-        })
-        .collect();
-    prefix_receipts.sort_by(|left, right| {
-        (
-            left.placement,
-            left.ordering_key.as_str(),
-            left.injection_id.as_str(),
-        )
-            .cmp(&(
-                right.placement,
-                right.ordering_key.as_str(),
-                right.injection_id.as_str(),
-            ))
-    });
-    let receipts_fingerprint: Vec<Value> = prefix_receipts
-        .into_iter()
-        .map(receipt_immutable_fingerprint)
-        .collect();
-
-    let canonical_payload = json!({
-        "compatibility_key": compat_key,
-        "project_id": config.project_id,
-        "location": config.location.as_str(),
-        "publisher": config.publisher,
-        "model": model,
-        "system_instruction_override": config.system_instruction_override,
-        "tools": tools_fingerprint,
-        "prefix_contributions": receipts_fingerprint,
-        "messages": covered_msgs,
-    });
-
-    let bytes = serde_json::to_vec(&canonical_payload).unwrap_or_default();
-    ContentDigest::sha256_of(&bytes)
-}
-
-fn receipt_immutable_fingerprint(receipt: &InjectionReceipt) -> Value {
-    json!({
-        "injection_id": receipt.injection_id,
-        "module_digest": receipt.module_digest,
-        "config_digest": receipt.config_digest,
-        "renderer_version": receipt.renderer_version,
-        "placement": receipt.placement,
-        "ordering_key": receipt.ordering_key,
-        "rendered_content_digest": receipt.rendered_content_digest,
-        "visibility_scope": receipt.visibility_scope,
-    })
+    projection_digest::compute_projection_digest(
+        plan,
+        covered_entries,
+        &config.compatibility_key(),
+        [
+            ("project_id", json!(config.project_id)),
+            ("location", json!(config.location.as_str())),
+            ("publisher", json!(config.publisher)),
+            ("model", json!(effective_model(config, plan))),
+            (
+                "system_instruction_override",
+                json!(config.system_instruction_override),
+            ),
+        ],
+    )
 }
 
 /// Map a canonical [`ToolDescriptor`] to a Vertex Gemini `functionDeclaration` JSON object.
@@ -409,8 +302,12 @@ pub fn encode_vertex_request_with_options(
             embedded_injection_ids.insert(receipt.injection_id.as_str());
         }
     }
-    let (system_contributions, developer_contributions) =
-        collect_extra_contributions(plan, &embedded_injection_ids, options.contribution_resolver);
+    let (system_contributions, developer_contributions) = collect_contributions(
+        plan,
+        &embedded_injection_ids,
+        options.contribution_resolver,
+        false,
+    );
 
     let mut system_parts: Vec<Value> = Vec::new();
     if let Some(sys) = config
@@ -428,7 +325,7 @@ pub fn encode_vertex_request_with_options(
         .get(msg_start_idx)
         .filter(|next| next.role == MessageRole::System)
     {
-        let sys_text = extract_plain_text(system_msg);
+        let sys_text = plain_text(system_msg);
         if !sys_text.trim().is_empty() {
             system_parts.push(json!({ "text": sys_text }));
         }
@@ -760,7 +657,7 @@ fn encode_function_call_part(
             native_call_id: spec
                 .provider_call_id
                 .as_ref()
-                .map(|id| id.as_str().to_owned()),
+                .map(|id| scrub_error_label(id.as_str())),
             detail: format!(
                 "cannot replay host functionCall ({}) with empty tool_name",
                 spec.logical_call_id
@@ -1001,7 +898,7 @@ fn encode_ordered_function_responses(
                 native_call_id: result
                     .provider_call_id
                     .as_ref()
-                    .map(|id| id.as_str().to_owned()),
+                    .map(|id| scrub_error_label(id.as_str())),
                 detail: format!(
                     "cannot encode Vertex functionResponse ({}) without tool_name",
                     result.logical_call_id
@@ -1049,75 +946,4 @@ fn encode_ordered_function_responses(
     }
 
     Ok(parts)
-}
-
-fn collect_extra_contributions(
-    plan: &ProviderRequestPlan,
-    embedded_injection_ids: &HashSet<&str>,
-    resolver: Option<&dyn ContributionResolver>,
-) -> (Vec<String>, Vec<String>) {
-    let Some(resolver) = resolver else {
-        return (Vec::new(), Vec::new());
-    };
-
-    let mut ordered: Vec<&InjectionReceipt> = plan.rendered_contributions.iter().collect();
-    ordered.sort_by(|left, right| {
-        (
-            left.placement,
-            left.ordering_key.as_str(),
-            left.injection_id.as_str(),
-        )
-            .cmp(&(
-                right.placement,
-                right.ordering_key.as_str(),
-                right.injection_id.as_str(),
-            ))
-    });
-
-    let mut seen_keys: HashSet<(&str, &str)> = HashSet::new();
-    let mut system_parts = Vec::new();
-    let mut developer_parts = Vec::new();
-
-    for receipt in ordered {
-        if embedded_injection_ids.contains(receipt.injection_id.as_str()) {
-            continue;
-        }
-        let dedup_key = (
-            receipt.injection_id.as_str(),
-            receipt.rendered_content_digest.as_hex(),
-        );
-        if !seen_keys.insert(dedup_key) {
-            continue;
-        }
-        let Some(text) = resolver.resolve_contribution(receipt) else {
-            continue;
-        };
-        if text.is_empty() {
-            continue;
-        }
-
-        match receipt.placement {
-            PromptRegion::SystemInstructions => system_parts.push(text),
-            PromptRegion::ToolDefs
-            | PromptRegion::SessionStartMemory
-            | PromptRegion::HistoricalExchanges
-            | PromptRegion::TurnLocalRecall
-            | PromptRegion::VolatileTail
-            | PromptRegion::CompactionEpoch => developer_parts.push(text),
-        }
-    }
-
-    (system_parts, developer_parts)
-}
-
-fn extract_plain_text(msg: &CanonicalMessage) -> String {
-    let mut parts = Vec::new();
-    for block in &msg.content {
-        if let ContentBlock::Text { text } = block {
-            if !text.is_empty() {
-                parts.push(text.as_str());
-            }
-        }
-    }
-    parts.join("\n")
 }
