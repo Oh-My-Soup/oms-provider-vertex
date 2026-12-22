@@ -2147,3 +2147,23 @@ fn turn_local_recall_goes_next_to_the_last_user_message() {
         ["memory", "Read a.rs", "Done.", "recall", "And b.rs?"].map(Some)
     );
 }
+
+#[tokio::test]
+async fn a_reply_that_was_broken_off_is_not_reported_as_complete() {
+    for (reason, expected, keeps_text) in [
+        ("STOP", ProviderFinishReason::Stop, true),
+        ("MAX_TOKENS", ProviderFinishReason::Length, true),
+        ("OTHER", ProviderFinishReason::Error, true),
+        ("LANGUAGE", ProviderFinishReason::Error, true),
+        ("MODEL_ARMOR", ProviderFinishReason::ContentFilter, false),
+    ] {
+        let body = sse_body(&[json!({ "candidates": [{
+            "content": { "parts": [{ "text": "Half of" }] }, "finishReason": reason
+        }]})]);
+        let chunks = vec![Ok(body.into_bytes())];
+        let (result, _) = run_chunks(200, Some("text/event-stream"), chunks).await;
+        let reply = result.unwrap();
+        assert_eq!(reply.finish_reason, expected, "{reason}");
+        assert_eq!(!reply.assistant_content.is_empty(), keeps_text, "{reason}");
+    }
+}
