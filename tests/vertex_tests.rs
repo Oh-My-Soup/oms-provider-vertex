@@ -23,7 +23,7 @@ use oms_provider_vertex::{
     LogicalCallIdAllocator, MalformedCorrelationKind, PROVIDER_ID, PROVIDER_MODULE_ID,
     ParseContext, ReplayPayloadStore, VertexError, VertexGeminiConfig, VertexGeminiProvider,
     VertexLocation, VertexSafetySetting, VertexServiceTier, VertexThinkingConfig,
-    VertexThinkingLevel, encode_vertex_request_with_options, parse_vertex_chunks,
+    VertexThinkingLevel, encode_vertex_request_with_options, is_sse_response, parse_vertex_chunks,
     resolve_vertex_endpoint,
 };
 use oms_sdk::{Provider, SdkError};
@@ -228,6 +228,153 @@ async fn drain_events(mut rx: mpsc::Receiver<ProviderEvent>) -> Vec<ProviderEven
         events.push(ev);
     }
     events
+}
+
+/// Run one turn against a server that answers with `status_line` and `body`.
+async fn run_turn_against(
+    status_line: &'static str,
+    content_type: &'static str,
+    body: String,
+) -> (
+    Result<oms_contracts::ProviderTurnResult, VertexError>,
+    Vec<ProviderEvent>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept");
+        read_http_request(&mut stream).await;
+        write_http_response(&mut stream, status_line, content_type, &[], body.as_bytes()).await;
+    });
+
+    let (handle, _entry, broker) = build_scoped_broker(
+        &format!("http://{addr}/v1/projects/"),
+        "google-vertex-oauth",
+        "unrelated-token",
+    );
+    let config = VertexGeminiConfig::new(
+        "gcp-errors",
+        VertexLocation::Global,
+        "gemini-2.5-pro",
+        ProviderAccountAffinity::new("acct-errors").unwrap(),
+        handle,
+    )
+    .with_endpoint_override(format!("http://{addr}/v1"));
+    let provider = VertexGeminiProvider::new(config, broker).unwrap();
+    let plan = mk_plan(
+        1,
+        "gemini-2.5-pro",
+        vec![mk_msg(
+            1,
+            None,
+            1,
+            MessageRole::User,
+            vec![ContentBlock::Text {
+                text: "run".to_owned(),
+            }],
+        )],
+        Vec::new(),
+    );
+    let (tx, rx) = mpsc::channel(64);
+    let result = provider.stream_turn_typed(plan, tx).await;
+    server.await.unwrap();
+    (result, drain_events(rx).await)
+}
+
+#[tokio::test]
+async fn test_upstream_error_text_is_scrubbed_and_bounded() {
+    // JSON error message and status, with the OAuth access token.
+    let body = json!({ "error": {
+        "status": "UNAUTHENTICATED",
+        "message": "Invalid token ya29.a0AfH6SMC_leaked, key AIzaSyLeaked333, Bearer opaque_tok_1. Sign in."
+    }});
+    let (result, _) =
+        run_turn_against("401 Unauthorized", "application/json", body.to_string()).await;
+    assert_eq!(
+        result.unwrap_err(),
+        VertexError::HttpStatus {
+            status: 401,
+            provider_code: Some("UNAUTHENTICATED".to_owned()),
+            body_excerpt: "Invalid token [REDACTED], key [REDACTED], Bearer [REDACTED]. Sign in."
+                .to_owned(),
+        }
+    );
+
+    // Raw body.
+    let (result, _) = run_turn_against(
+        "403 Forbidden",
+        "text/plain",
+        "x-goog-api-key: opaque_tok_2 and api_key=opaque_tok_3&mode=fast".to_owned(),
+    )
+    .await;
+    assert_eq!(
+        result.unwrap_err(),
+        VertexError::HttpStatus {
+            status: 403,
+            provider_code: None,
+            body_excerpt: "x-goog-api-key: [REDACTED] and api_key=[REDACTED]&mode=fast".to_owned(),
+        }
+    );
+
+    // A token across the 512-byte limit, with and without a recognizable pattern.
+    let pad = "x ".repeat(250);
+    for token in [
+        "ya29.crossing-the-limit-secret",
+        "opaquecrossingthelimitsecretvalue",
+    ] {
+        let body = json!({ "error": { "message": format!("{pad}{token} tail") } });
+        let (result, _) =
+            run_turn_against("401 Unauthorized", "application/json", body.to_string()).await;
+        let err = result.unwrap_err();
+        let VertexError::HttpStatus { body_excerpt, .. } = err else {
+            panic!("expected HttpStatus, got {err:?}");
+        };
+        assert!(!body_excerpt.contains("ya29"), "{body_excerpt}");
+        assert!(!body_excerpt.contains("opaque"), "{body_excerpt}");
+        assert!(body_excerpt.ends_with("..."), "{body_excerpt}");
+        assert!(body_excerpt.len() <= 515);
+    }
+
+    // In-band error.
+    let chunk = json!({ "error": {
+        "status": "INTERNAL ya29.in-status",
+        "message": format!("bad token ya29.in-message {}", "y ".repeat(600))
+    }});
+    let (result, _) =
+        run_turn_against("200 OK", "text/event-stream", format!("data: {chunk}\n\n")).await;
+    let err = result.unwrap_err();
+    let VertexError::ProviderResponseFailed { code, message } = err else {
+        panic!("expected ProviderResponseFailed, got {err:?}");
+    };
+    assert_eq!(code.as_deref(), Some("INTERNAL [REDACTED]"));
+    assert!(message.starts_with("bad token [REDACTED] y"), "{message}");
+    assert!(message.len() <= 515);
+
+    // Prompt block text.
+    let chunk = json!({ "promptFeedback": {
+        "blockReason": "OTHER",
+        "blockReasonMessage": "blocked ya29.in-block-message"
+    }});
+    let (result, events) =
+        run_turn_against("200 OK", "text/event-stream", format!("data: {chunk}\n\n")).await;
+    assert_eq!(
+        result.unwrap().finish_reason,
+        ProviderFinishReason::ContentFilter
+    );
+    assert!(events.iter().any(|event| matches!(
+        event,
+        ProviderEvent::RefusalDiagnostic { message, .. }
+            if message == "Vertex prompt blocked (OTHER): blocked [REDACTED]"
+    )));
+}
+
+#[test]
+fn test_sse_detection_accepts_invalid_utf8() {
+    let headers = BTreeMap::new();
+    assert!(is_sse_response(&headers, b"data: {}\n\n\xff"));
+    assert!(is_sse_response(&headers, b"\r\n: ping \xff\n"));
+    assert!(!is_sse_response(&headers, b" [{\"text\":\"\xff\"}]"));
+    assert!(!is_sse_response(&headers, b"{\"text\":\"\xff\"}"));
 }
 
 // ============================================================================

@@ -21,6 +21,7 @@ use crate::{
         VertexSignedBlocksPayload, VertexSignedPartKind, VertexSignedPartRecord,
         store_verified_payload,
     },
+    scrub::{scrub_error_label, scrub_error_message},
 };
 
 /// Contextual metadata needed to mint durable [`ReplayAttachment`]s during Vertex response parsing.
@@ -47,12 +48,10 @@ pub fn is_sse_response(headers: &BTreeMap<String, String>, body: &[u8]) -> bool 
             }
         }
     }
-    let trimmed = std::str::from_utf8(body).unwrap_or("").trim_start();
-    !trimmed.starts_with('{')
-        && !trimmed.starts_with('[')
-        && (trimmed.starts_with("data:")
-            || trimmed.starts_with("event:")
-            || trimmed.starts_with(':'))
+    let rest = body.trim_ascii_start();
+    !rest.starts_with(b"{")
+        && !rest.starts_with(b"[")
+        && (rest.starts_with(b"data:") || rest.starts_with(b"event:") || rest.starts_with(b":"))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -372,11 +371,11 @@ async fn ingest_chunk(
             .and_then(Value::as_str)
             .filter(|reason| !reason.trim().is_empty() && *reason != "BLOCK_REASON_UNSPECIFIED")
         {
-            acc.prompt_block_reason = Some(block_reason.to_owned());
+            acc.prompt_block_reason = Some(scrub_error_label(block_reason));
             acc.prompt_block_message = pf
                 .get("blockReasonMessage")
                 .and_then(Value::as_str)
-                .map(ToOwned::to_owned);
+                .map(scrub_error_message);
         }
     }
 
@@ -827,7 +826,8 @@ fn validate_function_call_batch(parts: &[PartState]) -> Result<(), VertexError> 
                     logical_call_ids: vec![*logical_call_id],
                     native_call_id: None,
                     detail: format!(
-                        "functionCall `{raw_name}` ({logical_call_id}) supplied empty explicit id; batch rejected before execution"
+                        "functionCall `{}` ({logical_call_id}) supplied empty explicit id; batch rejected before execution",
+                        scrub_error_label(raw_name)
                     ),
                 });
             }
@@ -837,7 +837,8 @@ fn validate_function_call_batch(parts: &[PartState]) -> Result<(), VertexError> 
                     logical_call_ids: vec![*logical_call_id],
                     native_call_id: Some(trimmed.to_owned()),
                     detail: format!(
-                        "functionCall `{raw_name}` ({logical_call_id}) supplied invalid explicit id: {err}"
+                        "functionCall `{}` ({logical_call_id}) supplied invalid explicit id: {err}",
+                        scrub_error_label(raw_name)
                     ),
                 });
             }
@@ -860,7 +861,8 @@ fn validate_function_call_batch(parts: &[PartState]) -> Result<(), VertexError> 
                     logical_call_ids: logical_ids.clone(),
                     native_call_id: Some(native_id.clone()),
                     detail: format!(
-                        "duplicate explicit Vertex functionCall.id `{native_id}` across {} calls ({:?}); batch rejected before execution",
+                        "duplicate explicit Vertex functionCall.id `{}` across {} calls ({:?}); batch rejected before execution",
+                        scrub_error_label(&native_id),
                         logical_ids.len(),
                         logical_ids
                     ),
@@ -1016,7 +1018,7 @@ fn extract_error_fields(err_val: Option<&Value>, default_msg: &str) -> (Option<S
     let code = val
         .get("status")
         .and_then(Value::as_str)
-        .map(ToOwned::to_owned)
+        .map(scrub_error_label)
         .or_else(|| {
             val.get("code")
                 .and_then(Value::as_i64)
@@ -1026,8 +1028,7 @@ fn extract_error_fields(err_val: Option<&Value>, default_msg: &str) -> (Option<S
         .get("message")
         .and_then(Value::as_str)
         .filter(|text| !text.trim().is_empty())
-        .unwrap_or(default_msg)
-        .to_owned();
+        .map_or_else(|| default_msg.to_owned(), scrub_error_message);
     (code, message)
 }
 

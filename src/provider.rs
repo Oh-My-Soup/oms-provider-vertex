@@ -30,6 +30,7 @@ use crate::{
     error::VertexError,
     parse::{ParseContext, is_sse_response, parse_vertex_body, parse_vertex_stream},
     replay::{InMemoryReplayPayloadStore, ReplayPayloadStore},
+    scrub::{scrub_error_label, scrub_error_message, scrub_raw_body_excerpt},
 };
 
 /// Google Vertex AI Gemini streaming provider (OMS v2 Slot 1).
@@ -572,39 +573,24 @@ fn estimate_plan_token_cost(config: &VertexGeminiConfig, plan: &ProviderRequestP
 }
 
 fn parse_http_error_excerpt(body: &[u8]) -> (Option<String>, String) {
-    if let Ok(val) = serde_json::from_slice::<Value>(body) {
-        if let Some(err) = val.get("error") {
-            let code = err
-                .get("status")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned)
-                .or_else(|| {
-                    err.get("code")
-                        .and_then(Value::as_i64)
-                        .map(|n| n.to_string())
-                });
-            if let Some(msg) = err.get("message").and_then(Value::as_str) {
-                return (code, truncate_utf8(msg, 512));
+    const MAX_JSON_ERROR_BYTES: usize = 256 * 1024;
+    if body.len() <= MAX_JSON_ERROR_BYTES {
+        if let Ok(val) = serde_json::from_slice::<Value>(body) {
+            if let Some(err) = val.get("error") {
+                let code = err
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .map(scrub_error_label)
+                    .or_else(|| {
+                        err.get("code")
+                            .and_then(Value::as_i64)
+                            .map(|n| n.to_string())
+                    });
+                if let Some(msg) = err.get("message").and_then(Value::as_str) {
+                    return (code, scrub_error_message(msg));
+                }
             }
         }
     }
-    let text = String::from_utf8_lossy(body);
-    (None, truncate_utf8(text.trim(), 512))
-}
-
-fn truncate_utf8(text: &str, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text.to_owned();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    #[expect(
-        clippy::string_slice,
-        reason = "end is below text.len() and was walked back to a char boundary"
-    )]
-    let mut out = text[..end].to_owned();
-    out.push_str("...");
-    out
+    (None, scrub_raw_body_excerpt(body))
 }
