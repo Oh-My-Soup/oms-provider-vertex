@@ -1,5 +1,5 @@
 //! Google Vertex AI regional/global endpoint resolution, strict input validation,
-//! OAuth2 brokered auth config, epoch fencing, clock abstraction, and checked
+//! `OAuth2` brokered auth config, epoch fencing, clock abstraction, and checked
 //! `LogicalCallId` allocation (RFC-0001 v5 §2.2, §4.3, §4.4 Slot 1, R19, B5).
 
 use std::{
@@ -188,7 +188,7 @@ pub enum VertexServiceTier {
 
 /// Configuration for [`crate::VertexGeminiProvider`].
 ///
-/// Strictly stores an opaque [`SecretHandleId`] for OAuth2 Bearer injection at the
+/// Strictly stores an opaque [`SecretHandleId`] for `OAuth2` Bearer injection at the
 /// [`oms_sdk::HttpCredentialBroker`] boundary (NEVER raw OAuth access tokens or API keys!).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VertexGeminiConfig {
@@ -209,7 +209,7 @@ pub struct VertexGeminiConfig {
     pub model: String,
     /// Account affinity tag scoped into [`ReplayCompatibilityKey`].
     pub account_affinity: ProviderAccountAffinity,
-    /// Opaque host-brokered OAuth2 Bearer secret handle (NEVER raw token bytes!).
+    /// Opaque host-brokered `OAuth2` Bearer secret handle (NEVER raw token bytes!).
     pub secret_handle: SecretHandleId,
     /// Optional GCP billing/quota project sent via `x-goog-user-project` header.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -399,15 +399,15 @@ impl VertexGeminiConfig {
         if let Some(ref quota_proj) = self.quota_project_id {
             let _ = validate_project_id(quota_proj)?;
         }
-        for (k, v) in &self.labels {
-            if k.trim().is_empty() || k.contains('\r') || k.contains('\n') {
+        for (key, value) in &self.labels {
+            if key.trim().is_empty() || key.contains('\r') || key.contains('\n') {
                 return Err(VertexError::InvalidConfig(format!(
-                    "invalid Vertex label key `{k}`"
+                    "invalid Vertex label key `{key}`"
                 )));
             }
-            if v.contains('\r') || v.contains('\n') {
+            if value.contains('\r') || value.contains('\n') {
                 return Err(VertexError::InvalidConfig(format!(
-                    "invalid Vertex label value for key `{k}`"
+                    "invalid Vertex label value for key `{key}`"
                 )));
             }
         }
@@ -478,7 +478,7 @@ pub fn validate_project_id(raw: &str) -> Result<&str, VertexError> {
     reject_forbidden_segment_patterns("project_id", raw)?;
     if !raw
         .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':'))
     {
         return Err(VertexError::InvalidConfig(format!(
             "project_id `{raw}` contains invalid characters"
@@ -507,7 +507,7 @@ pub fn validate_location_str(raw: &str) -> Result<&str, VertexError> {
     reject_forbidden_segment_patterns("location", raw)?;
     if !raw
         .bytes()
-        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
     {
         return Err(VertexError::InvalidConfig(format!(
             "location `{raw}` may only contain lowercase ASCII letters, digits, and '-'"
@@ -536,7 +536,7 @@ pub fn validate_publisher(raw: &str) -> Result<&str, VertexError> {
     reject_forbidden_segment_patterns("publisher", raw)?;
     if !raw
         .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
     {
         return Err(VertexError::InvalidConfig(format!(
             "publisher `{raw}` contains invalid characters"
@@ -568,7 +568,7 @@ pub fn validate_model_id(raw: &str) -> Result<&str, VertexError> {
     }
     if !raw
         .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@'))
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'@'))
     {
         return Err(VertexError::InvalidConfig(format!(
             "model_id `{raw}` contains invalid characters"
@@ -583,7 +583,7 @@ fn validate_api_version(raw: &str) -> Result<&str, VertexError> {
             "api_version must be 1..=32 characters".to_owned(),
         ));
     }
-    if !raw.bytes().all(|b| b.is_ascii_alphanumeric()) {
+    if !raw.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
         return Err(VertexError::InvalidConfig(format!(
             "api_version `{raw}` must be alphanumeric (e.g. `v1` or `v1beta1`)"
         )));
@@ -600,7 +600,7 @@ fn reject_forbidden_segment_patterns(field: &str, raw: &str) -> Result<(), Verte
         || raw.contains('#')
         || raw.contains('&')
         || raw.contains('%')
-        || raw.bytes().any(|b| b == 0)
+        || raw.bytes().any(|byte| byte == 0)
         || lower.contains("key=")
     {
         return Err(VertexError::InvalidConfig(format!(
@@ -621,10 +621,7 @@ fn resolve_vertex_base_url(config: &VertexGeminiConfig) -> Result<String, Vertex
             ));
         }
         if let Some(after_scheme) = trimmed.split_once("://").map(|(_, rest)| rest) {
-            let path_and_more = after_scheme
-                .find('/')
-                .map(|idx| &after_scheme[idx..])
-                .unwrap_or("");
+            let path_and_more = after_scheme.split_once('/').map_or("", |(_, path)| path);
             let raw_path = path_and_more.split(['?', '#']).next().unwrap_or("");
             let lower_raw = raw_path.to_ascii_lowercase();
             if raw_path.split('/').any(|seg| seg == "..")
@@ -672,7 +669,7 @@ fn resolve_vertex_base_url(config: &VertexGeminiConfig) -> Result<String, Vertex
             ));
         }
         let lower_path = parsed.path().to_ascii_lowercase();
-        if parsed.path().split('/').any(|s| s == "..")
+        if parsed.path().split('/').any(|segment| segment == "..")
             || lower_path.contains("%2e")
             || lower_path.contains("%2f")
             || lower_path.contains("%5c")
@@ -707,7 +704,7 @@ pub fn resolve_vertex_endpoint(
     let publisher = validate_publisher(&config.publisher)?;
 
     let chosen_model = match model_override {
-        Some(m) if !m.is_empty() => m,
+        Some(name) if !name.is_empty() => name,
         _ => config.model.as_str(),
     };
     let model = validate_model_id(chosen_model)?;
@@ -731,14 +728,14 @@ pub fn resolve_vertex_endpoint(
             "resolved Vertex endpoint URL must not contain userinfo".to_owned(),
         ));
     }
-    for (k, _) in url.query_pairs() {
-        let lower = k.to_ascii_lowercase();
+    for (name, _) in url.query_pairs() {
+        let lower = name.to_ascii_lowercase();
         if matches!(
             lower.as_str(),
             "key" | "api_key" | "api-key" | "apikey" | "access_token" | "token"
         ) {
             return Err(VertexError::InvalidConfig(format!(
-                "resolved Vertex endpoint URL must not carry credential query param `{k}`"
+                "resolved Vertex endpoint URL must not carry credential query param `{name}`"
             )));
         }
     }
@@ -790,6 +787,10 @@ impl EpochProvider for StaticEpochProvider {
 
 /// Thread-safe mutable epoch provider suitable for live `oms-runtime` integration.
 #[derive(Debug)]
+#[expect(
+    clippy::struct_field_names,
+    reason = "field names mirror EpochSnapshot and appear in Debug output"
+)]
 pub struct AtomicEpochProvider {
     lease_epoch: AtomicU64,
     policy_epoch: AtomicU64,
@@ -844,8 +845,9 @@ impl Clock for SystemClock {
     fn now_unix_ms(&self) -> u64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-            .unwrap_or(0)
+            .map_or(0, |elapsed| {
+                u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+            })
     }
 }
 

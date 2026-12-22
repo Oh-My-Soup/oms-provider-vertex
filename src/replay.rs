@@ -33,7 +33,7 @@ impl InMemoryReplayPayloadStore {
     }
 
     pub fn len(&self) -> usize {
-        self.blobs.read().map(|g| g.len()).unwrap_or(0)
+        self.blobs.read().map_or(0, |guard| guard.len())
     }
 
     pub fn is_empty(&self) -> bool {
@@ -43,8 +43,7 @@ impl InMemoryReplayPayloadStore {
     pub fn contains(&self, blob_ref: &BlobRef) -> bool {
         self.blobs
             .read()
-            .map(|g| g.contains_key(blob_ref))
-            .unwrap_or(false)
+            .is_ok_and(|guard| guard.contains_key(blob_ref))
     }
 }
 
@@ -59,7 +58,7 @@ impl ReplayPayloadStore for InMemoryReplayPayloadStore {
         self.blobs
             .read()
             .ok()
-            .and_then(|g| g.get(blob_ref).cloned())
+            .and_then(|guard| guard.get(blob_ref).cloned())
     }
 }
 
@@ -71,8 +70,8 @@ pub fn store_verified_payload(
 ) -> Result<BlobRef, VertexError> {
     let digest = ContentDigest::sha256_of(&bytes);
     let blob_ref = BlobRef::new(format!("blob:sha256:{}", digest.as_hex()))?;
-    if let Some(s) = store {
-        s.store_bytes(blob_ref.clone(), bytes);
+    if let Some(store) = store {
+        store.store_bytes(blob_ref.clone(), bytes);
     }
     Ok(blob_ref)
 }

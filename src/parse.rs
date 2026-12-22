@@ -36,9 +36,9 @@ pub struct ParseContext {
 /// Determine whether an HTTP response should be parsed as Server-Sent Events (SSE)
 /// versus non-streaming JSON (single object or JSON chunk array).
 pub fn is_sse_response(headers: &BTreeMap<String, String>, body: &[u8]) -> bool {
-    for (k, v) in headers {
-        if k.eq_ignore_ascii_case("content-type") {
-            let lower = v.to_ascii_lowercase();
+    for (name, value) in headers {
+        if name.eq_ignore_ascii_case("content-type") {
+            let lower = value.to_ascii_lowercase();
             if lower.contains("text/event-stream") {
                 return true;
             }
@@ -129,23 +129,21 @@ impl VertexSseParser {
         self.pending_line_bytes.extend_from_slice(chunk);
 
         let mut cursor = 0usize;
-        while let Some(rel_nl) = self.pending_line_bytes[cursor..]
-            .iter()
-            .position(|&b| b == b'\n')
+        while let Some(raw_line) = self
+            .pending_line_bytes
+            .get(cursor..)
+            .and_then(|rest| rest.split_inclusive(|&byte| byte == b'\n').next())
+            .and_then(|segment| segment.strip_suffix(b"\n"))
         {
-            let nl_idx = cursor + rel_nl;
-            let mut line_bytes = &self.pending_line_bytes[cursor..nl_idx];
-            if line_bytes.ends_with(b"\r") {
-                line_bytes = &line_bytes[..line_bytes.len() - 1];
-            }
+            let line_bytes = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
             let line = std::str::from_utf8(line_bytes)
-                .map_err(|e| {
+                .map_err(|error| {
                     VertexError::MalformedResponse(format!(
-                        "Vertex SSE line is not valid UTF-8: {e}"
+                        "Vertex SSE line is not valid UTF-8: {error}"
                     ))
                 })?
                 .to_owned();
-            cursor = nl_idx + 1;
+            cursor += raw_line.len() + 1;
 
             if self.process_line(&line, ctx, id_alloc, event_tx).await? {
                 self.done = true;
@@ -173,9 +171,9 @@ impl VertexSseParser {
             if tail.ends_with(b"\r") {
                 tail.pop();
             }
-            let line = std::str::from_utf8(&tail).map_err(|e| {
+            let line = std::str::from_utf8(&tail).map_err(|error| {
                 VertexError::MalformedResponse(format!(
-                    "trailing Vertex SSE line is not valid UTF-8: {e}"
+                    "trailing Vertex SSE line is not valid UTF-8: {error}"
                 ))
             })?;
             let _ = self.process_line(line, ctx, id_alloc, event_tx).await?;
@@ -295,8 +293,8 @@ async fn process_sse_data(
         return Ok(true);
     }
 
-    let chunk: Value = serde_json::from_str(trimmed).map_err(|e| {
-        VertexError::MalformedResponse(format!("invalid Vertex SSE JSON chunk: {e}"))
+    let chunk: Value = serde_json::from_str(trimmed).map_err(|error| {
+        VertexError::MalformedResponse(format!("invalid Vertex SSE JSON chunk: {error}"))
     })?;
     ingest_chunk(acc, &chunk, ctx, id_alloc, event_tx).await?;
     Ok(false)
@@ -310,8 +308,8 @@ pub async fn parse_vertex_body(
     replay_store: Option<&dyn ReplayPayloadStore>,
     event_tx: &mpsc::Sender<ProviderEvent>,
 ) -> Result<ProviderTurnResult, VertexError> {
-    let payload: Value = serde_json::from_slice(json_bytes).map_err(|e| {
-        VertexError::MalformedResponse(format!("invalid Vertex JSON response body: {e}"))
+    let payload: Value = serde_json::from_slice(json_bytes).map_err(|error| {
+        VertexError::MalformedResponse(format!("invalid Vertex JSON response body: {error}"))
     })?;
 
     let mut acc = StreamAccumulator::default();
@@ -354,7 +352,7 @@ async fn ingest_chunk(
     }
     acc.seen_any_chunk = true;
 
-    if let Some(err_obj) = chunk.get("error").filter(|e| !e.is_null()) {
+    if let Some(err_obj) = chunk.get("error").filter(|error| !error.is_null()) {
         let (code, message) = extract_error_fields(Some(err_obj), "Google Vertex AI API error");
         return Err(VertexError::ProviderResponseFailed { code, message });
     }
@@ -362,7 +360,7 @@ async fn ingest_chunk(
     if let Some(resp_id) = chunk
         .get("responseId")
         .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
+        .filter(|id| !id.trim().is_empty())
     {
         acc.response_id = Some(resp_id.to_owned());
     }
@@ -372,7 +370,7 @@ async fn ingest_chunk(
         if let Some(block_reason) = pf
             .get("blockReason")
             .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty() && *s != "BLOCK_REASON_UNSPECIFIED")
+            .filter(|reason| !reason.trim().is_empty() && *reason != "BLOCK_REASON_UNSPECIFIED")
         {
             acc.prompt_block_reason = Some(block_reason.to_owned());
             acc.prompt_block_message = pf
@@ -404,7 +402,7 @@ async fn ingest_chunk(
         if let Some(reason) = candidate
             .get("finishReason")
             .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty() && *s != "FINISH_REASON_UNSPECIFIED")
+            .filter(|reason| !reason.trim().is_empty() && *reason != "FINISH_REASON_UNSPECIFIED")
         {
             acc.finish_reason = Some(reason.to_owned());
         }
@@ -423,7 +421,7 @@ async fn ingest_part(
     let thought_sig = part
         .get("thoughtSignature")
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
+        .filter(|signature| !signature.is_empty())
         .map(ToOwned::to_owned);
 
     if let Some(fc) = part.get("functionCall") {
@@ -439,14 +437,14 @@ async fn ingest_part(
 
         let explicit_id = match fc.get("id") {
             None | Some(Value::Null) => ExplicitIdField::Omitted,
-            Some(Value::String(s)) => ExplicitIdField::Explicit(s.clone()),
+            Some(Value::String(id)) => ExplicitIdField::Explicit(id.clone()),
             Some(_) => ExplicitIdField::Explicit(String::new()),
         };
 
         let arguments_json = fc
             .get("args")
             .cloned()
-            .filter(|v| !v.is_null())
+            .filter(|args| !args.is_null())
             .unwrap_or_else(|| json!({}));
 
         if let Ok(args_str) = serde_json::to_string(&arguments_json) {
@@ -571,9 +569,11 @@ async fn finalize_turn(
             .prompt_block_message
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|m| format!("Vertex prompt blocked ({block_reason}): {m}"))
-            .unwrap_or_else(|| format!("Vertex prompt blocked by safety filter ({block_reason})"));
+            .filter(|text| !text.is_empty())
+            .map_or_else(
+                || format!("Vertex prompt blocked by safety filter ({block_reason})"),
+                |detail| format!("Vertex prompt blocked ({block_reason}): {detail}"),
+            );
 
         send_event(
             event_tx,
@@ -701,12 +701,12 @@ async fn finalize_turn(
                     ExplicitIdField::Omitted => None,
                     ExplicitIdField::Explicit(raw) => {
                         let trimmed = raw.trim();
-                        Some(ProviderCallId::new(trimmed).map_err(|e| {
+                        Some(ProviderCallId::new(trimmed).map_err(|error| {
                             VertexError::MalformedNativeCorrelation {
                                 kind: MalformedCorrelationKind::EmptyExplicitCallId,
                                 logical_call_ids: vec![logical_call_id],
                                 native_call_id: Some(trimmed.to_owned()),
-                                detail: format!("invalid explicit functionCall.id: {e}"),
+                                detail: format!("invalid explicit functionCall.id: {error}"),
                             }
                         })?)
                     }
@@ -808,8 +808,8 @@ fn validate_function_call_batch(parts: &[PartState]) -> Result<(), VertexError> 
                 kind: MalformedCorrelationKind::MissingOrEmptyFunctionName,
                 logical_call_ids: vec![*logical_call_id],
                 native_call_id: match explicit_id {
-                    ExplicitIdField::Explicit(s) if !s.trim().is_empty() => {
-                        Some(s.trim().to_owned())
+                    ExplicitIdField::Explicit(id) if !id.trim().is_empty() => {
+                        Some(id.trim().to_owned())
                     }
                     _ => None,
                 },
@@ -892,7 +892,8 @@ fn build_replay_attachments(
             covered_entries: ctx.covered_entries.clone(),
             parts: signed_parts,
         };
-        let bytes = serde_json::to_vec(&payload).map_err(|e| VertexError::Json(e.to_string()))?;
+        let bytes =
+            serde_json::to_vec(&payload).map_err(|error| VertexError::Json(error.to_string()))?;
         let payload_ref = store_verified_payload(replay_store, bytes)?;
 
         attachments.push(ReplayAttachment {
@@ -914,7 +915,8 @@ fn build_replay_attachments(
             covered_entries: ctx.covered_entries.clone(),
             correlations,
         };
-        let bytes = serde_json::to_vec(&payload).map_err(|e| VertexError::Json(e.to_string()))?;
+        let bytes =
+            serde_json::to_vec(&payload).map_err(|error| VertexError::Json(error.to_string()))?;
         let payload_ref = store_verified_payload(replay_store, bytes)?;
 
         attachments.push(ReplayAttachment {
@@ -965,10 +967,11 @@ fn determine_finish_reason(
     }
     match finish_reason {
         Some("MAX_TOKENS" | "CONTINUATION") => ProviderFinishReason::Length,
-        Some(r) if is_malformed_finish_reason(r) => ProviderFinishReason::Error,
-        Some(r) if is_safety_or_refusal_finish_reason(r) => ProviderFinishReason::ContentFilter,
-        Some("STOP") | None => ProviderFinishReason::Stop,
-        Some(_) => ProviderFinishReason::Stop,
+        Some(reason) if is_malformed_finish_reason(reason) => ProviderFinishReason::Error,
+        Some(reason) if is_safety_or_refusal_finish_reason(reason) => {
+            ProviderFinishReason::ContentFilter
+        }
+        _ => ProviderFinishReason::Stop,
     }
 }
 
@@ -1022,7 +1025,7 @@ fn extract_error_fields(err_val: Option<&Value>, default_msg: &str) -> (Option<S
     let message = val
         .get("message")
         .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
+        .filter(|text| !text.trim().is_empty())
         .unwrap_or(default_msg)
         .to_owned();
     (code, message)

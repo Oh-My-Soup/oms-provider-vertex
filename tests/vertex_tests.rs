@@ -5,6 +5,7 @@
 
 use std::{
     collections::BTreeMap,
+    fmt::Write as _,
     sync::{Arc, Mutex},
 };
 
@@ -70,9 +71,9 @@ async fn read_http_request(stream: &mut TcpStream) -> CapturedHttpRequest {
     let mut content_length = 0usize;
 
     for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            let key = k.trim().to_ascii_lowercase();
-            let val = v.trim().to_owned();
+        if let Some((raw_key, raw_value)) = line.split_once(':') {
+            let key = raw_key.trim().to_ascii_lowercase();
+            let val = raw_value.trim().to_owned();
             if key == "content-length" {
                 content_length = val.parse::<usize>().unwrap_or(0);
             }
@@ -110,8 +111,8 @@ async fn write_http_response(
         "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n",
         body.len()
     );
-    for (k, v) in extra_headers {
-        head.push_str(&format!("{k}: {v}\r\n"));
+    for (name, value) in extra_headers {
+        write!(head, "{name}: {value}\r\n").expect("format header");
     }
     head.push_str("\r\n");
     stream.write_all(head.as_bytes()).await.expect("write head");
@@ -428,9 +429,7 @@ async fn test_2_live_http_oauth_bearer_quota_project_and_thought_signature_repla
         fc_sig = fc_sig,
     );
 
-    let sse_turn2 = concat!(
-        "data: {\"responseId\":\"vtx_resp_002\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"All checks passed cleanly.\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":600,\"candidatesTokenCount\":14,\"thoughtsTokenCount\":0,\"cachedContentTokenCount\":180,\"totalTokenCount\":614}}\n\n"
-    );
+    let sse_turn2 = "data: {\"responseId\":\"vtx_resp_002\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"All checks passed cleanly.\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":600,\"candidatesTokenCount\":14,\"thoughtsTokenCount\":0,\"cachedContentTokenCount\":180,\"totalTokenCount\":614}}\n\n";
 
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
@@ -511,15 +510,15 @@ async fn test_2_live_http_oauth_bearer_quota_project_and_thought_signature_repla
     assert_eq!(res1.usage.cached_input_tokens, 180);
     assert_eq!(res1.usage.reasoning_tokens, 95);
     assert_eq!(res1.tool_calls.len(), 2);
-    assert!(events1.iter().any(|e| matches!(
-        e,
+    assert!(events1.iter().any(|event| matches!(
+        event,
         ProviderEvent::ReasoningDelta { delta } if delta.contains("Analyzing workspace")
     )));
-    assert!(events1.iter().any(|e| matches!(
-        e,
-        ProviderEvent::ReplayAttachmentProduced(a)
-        if a.replay_mode == ReplayMode::SignedBlock
-            && a.compatibility_key.api_family == GOOGLE_VERTEX_API_FAMILY
+    assert!(events1.iter().any(|event| matches!(
+        event,
+        ProviderEvent::ReplayAttachmentProduced(attachment)
+        if attachment.replay_mode == ReplayMode::SignedBlock
+            && attachment.compatibility_key.api_family == GOOGLE_VERTEX_API_FAMILY
     )));
 
     // Turn 2: attach Turn 1's ReplayAttachments + a foreign incompatible attachment +
@@ -666,7 +665,9 @@ async fn test_2_live_http_oauth_bearer_quota_project_and_thought_signature_repla
 
     let fc_part_1 = model_parts
         .iter()
-        .find(|p| p.pointer("/functionCall/name").and_then(Value::as_str) == Some("read_file"))
+        .find(|part| {
+            part.pointer("/functionCall/name").and_then(Value::as_str) == Some("read_file")
+        })
         .expect("read_file functionCall part");
     assert_eq!(fc_part_1["thoughtSignature"], fc_sig);
     assert_eq!(fc_part_1["functionCall"]["id"], "vtx_fc_01");
@@ -703,9 +704,7 @@ async fn test_3_positional_and_explicit_b4_correlation() {
     };
 
     // Case A: Positional (id-less) parallel Gemini functionCalls preserve order with NO fabricated IDs!
-    let sse_positional = concat!(
-        "data: {\"responseId\":\"vtx_pos_1\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"read_file\",\"args\":{\"path\":\"a.rs\"}}},{\"functionCall\":{\"name\":\"list_dir\",\"args\":{\"path\":\"src\"}}}]},\"finishReason\":\"STOP\"}]}\n\n"
-    );
+    let sse_positional = "data: {\"responseId\":\"vtx_pos_1\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"read_file\",\"args\":{\"path\":\"a.rs\"}}},{\"functionCall\":{\"name\":\"list_dir\",\"args\":{\"path\":\"src\"}}}]},\"finishReason\":\"STOP\"}]}\n\n";
     let (tx_pos, _rx_pos) = mpsc::channel(32);
     let res_pos = parse_vertex_chunks(
         [sse_positional.as_bytes()],
@@ -805,9 +804,7 @@ async fn test_3_positional_and_explicit_b4_correlation() {
     assert!(resp_parts[1]["functionResponse"].get("id").is_none());
 
     // Case B: Duplicate non-empty explicit `functionCall.id` REJECTED fail-closed BEFORE execution!
-    let sse_dup = concat!(
-        "data: {\"responseId\":\"vtx_dup\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"id\":\"dup_id_42\",\"name\":\"read_file\",\"args\":{\"path\":\"a.rs\"}}},{\"functionCall\":{\"id\":\"dup_id_42\",\"name\":\"read_file\",\"args\":{\"path\":\"b.rs\"}}}]},\"finishReason\":\"STOP\"}]}\n\n"
-    );
+    let sse_dup = "data: {\"responseId\":\"vtx_dup\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"id\":\"dup_id_42\",\"name\":\"read_file\",\"args\":{\"path\":\"a.rs\"}}},{\"functionCall\":{\"id\":\"dup_id_42\",\"name\":\"read_file\",\"args\":{\"path\":\"b.rs\"}}}]},\"finishReason\":\"STOP\"}]}\n\n";
     let (tx_dup, rx_dup) = mpsc::channel(32);
     let err_dup = parse_vertex_chunks(
         [sse_dup.as_bytes()],
@@ -838,15 +835,13 @@ async fn test_3_positional_and_explicit_b4_correlation() {
         }
         other => panic!("expected DuplicateExplicitCallId, got {other:?}"),
     }
-    assert!(!events_dup.iter().any(|e| matches!(
-        e,
+    assert!(!events_dup.iter().any(|event| matches!(
+        event,
         ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_)
     )));
 
     // Case C: Empty explicit `functionCall.id` and missing `functionCall.name` rejected fail-closed!
-    let sse_empty_id = concat!(
-        "data: {\"responseId\":\"vtx_empty\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"id\":\"  \",\"name\":\"read_file\",\"args\":{}}}]},\"finishReason\":\"STOP\"}]}\n\n"
-    );
+    let sse_empty_id = "data: {\"responseId\":\"vtx_empty\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"id\":\"  \",\"name\":\"read_file\",\"args\":{}}}]},\"finishReason\":\"STOP\"}]}\n\n";
     let (tx_e, _rx_e) = mpsc::channel(16);
     let err_empty = parse_vertex_chunks(
         [sse_empty_id.as_bytes()],
@@ -909,11 +904,11 @@ async fn test_4_safety_recitation_prohibited_content_refusal_isolation() {
             res.assistant_content.is_empty(),
             "{reason} response content must NEVER enter canonical replay"
         );
-        assert!(res.tool_calls.is_empty());
-        assert!(res.replay_attachments.is_empty());
+        assert_eq!(res.tool_calls, [] as [oms_contracts::ToolCallSpec; 0]);
+        assert_eq!(res.replay_attachments, [] as [ReplayAttachment; 0]);
         assert_eq!(res.usage.input_tokens, 90);
-        assert!(events.iter().any(|e| matches!(
-            e,
+        assert!(events.iter().any(|event| matches!(
+            event,
             ProviderEvent::RefusalDiagnostic {
                 provider_code: Some(ref code),
                 ..
@@ -922,9 +917,7 @@ async fn test_4_safety_recitation_prohibited_content_refusal_isolation() {
     }
 
     // Also test prompt-level `promptFeedback.blockReason`.
-    let sse_prompt_block = concat!(
-        "data: {\"responseId\":\"vtx_pb\",\"promptFeedback\":{\"blockReason\":\"PROHIBITED_CONTENT\",\"blockReasonMessage\":\"Blocked by policy\"},\"usageMetadata\":{\"promptTokenCount\":40,\"totalTokenCount\":40}}\n\n"
-    );
+    let sse_prompt_block = "data: {\"responseId\":\"vtx_pb\",\"promptFeedback\":{\"blockReason\":\"PROHIBITED_CONTENT\",\"blockReasonMessage\":\"Blocked by policy\"},\"usageMetadata\":{\"promptTokenCount\":40,\"totalTokenCount\":40}}\n\n";
     let (tx_pb, rx_pb) = mpsc::channel(16);
     let res_pb = parse_vertex_chunks(
         [sse_prompt_block.as_bytes()],
@@ -938,13 +931,13 @@ async fn test_4_safety_recitation_prohibited_content_refusal_isolation() {
     drop(tx_pb);
     let events_pb = drain_events(rx_pb).await;
     assert_eq!(res_pb.finish_reason, ProviderFinishReason::ContentFilter);
-    assert!(res_pb.assistant_content.is_empty());
-    assert!(events_pb.iter().any(|e| matches!(
-        e,
+    assert_eq!(res_pb.assistant_content, [] as [ContentBlock; 0]);
+    assert!(events_pb.iter().any(|event| matches!(
+        event,
         ProviderEvent::RefusalDiagnostic {
-            provider_code: Some(ref c),
+            provider_code: Some(ref code),
             ..
-        } if c == "PROHIBITED_CONTENT"
+        } if code == "PROHIBITED_CONTENT"
     )));
 }
 
@@ -1108,8 +1101,8 @@ async fn test_6_utf8_multibyte_split_across_sse_chunks_lossless() {
     assert!(result.assistant_content.contains(&ContentBlock::Text {
         text: expected_text.to_owned(),
     }));
-    assert!(events.iter().any(|e| matches!(
-        e,
+    assert!(events.iter().any(|event| matches!(
+        event,
         ProviderEvent::TextDelta { delta } if delta == expected_text
     )));
 
@@ -1216,7 +1209,7 @@ fn test_7_oms_module_toml_manifest_contract_validation() {
     let net_caps: Vec<_> = iface
         .capabilities
         .iter()
-        .filter_map(|c| match c {
+        .filter_map(|capability| match capability {
             CapabilitySpec::NetworkConnect {
                 origin,
                 protocol,
@@ -1234,7 +1227,7 @@ fn test_7_oms_module_toml_manifest_contract_validation() {
     let secret_caps: Vec<(&str, &str)> = iface
         .capabilities
         .iter()
-        .filter_map(|c| match c {
+        .filter_map(|capability| match capability {
             CapabilitySpec::SecretUse {
                 secret_handle,
                 operation,
@@ -1336,13 +1329,13 @@ async fn test_8_projection_constraints_and_replay_store_integrity() {
         constraints
             .protected_spans
             .iter()
-            .any(|s| s.start_entry == 1 && s.end_entry == 1)
+            .any(|span| span.start_entry == 1 && span.end_entry == 1)
     );
     assert!(
         constraints
             .protected_spans
             .iter()
-            .any(|s| s.start_entry == 3 && s.end_entry == 4)
+            .any(|span| span.start_entry == 3 && span.end_entry == 4)
     );
     assert!(constraints.estimated_input_cost > 0);
 

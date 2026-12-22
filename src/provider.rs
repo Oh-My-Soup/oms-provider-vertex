@@ -36,7 +36,7 @@ use crate::{
 ///
 /// # Security Boundaries (RFC-0001 R19, B5)
 /// - Holds ONLY an [`Arc<dyn HttpCredentialBroker>`] and an opaque [`oms_contracts::SecretHandleId`].
-/// - NEVER holds, stores, inspects, or logs raw OAuth2 access tokens or API keys, and NEVER
+/// - NEVER holds, stores, inspects, or logs raw `OAuth2` access tokens or API keys, and NEVER
 ///   places credentials in `?key=...` query strings.
 /// - Delegates `Authorization: Bearer <token>` injection strictly to the host broker with
 ///   explicit [`oms_contracts::RedirectPolicy`] enforcement (default `DenyAll`).
@@ -50,6 +50,10 @@ pub struct VertexGeminiProvider {
     logical_call_ids: LogicalCallIdAllocator,
 }
 
+#[expect(
+    clippy::missing_fields_in_debug,
+    reason = "Debug exposes only the provider id and config; host handles and runtime state stay out"
+)]
 impl fmt::Debug for VertexGeminiProvider {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("VertexGeminiProvider")
@@ -189,7 +193,7 @@ impl VertexGeminiProvider {
                 let host_calls: Vec<_> = msg
                     .content
                     .iter()
-                    .filter_map(|b| match b {
+                    .filter_map(|block| match block {
                         ContentBlock::ToolCall(spec)
                             if spec.execution_owner == ExecutionOwner::Host =>
                         {
@@ -199,7 +203,9 @@ impl VertexGeminiProvider {
                     })
                     .collect();
 
-                if !host_calls.is_empty() {
+                if host_calls.is_empty() {
+                    active_call_group = None;
+                } else {
                     let group_idx = atomic_exchange_groups.len();
                     atomic_exchange_groups.push(vec![msg.entry_id]);
                     entry_to_group_idx.insert(msg.entry_id, group_idx);
@@ -210,8 +216,6 @@ impl VertexGeminiProvider {
                             call_native_to_group.insert(native_id.as_str().to_owned(), group_idx);
                         }
                     }
-                } else {
-                    active_call_group = None;
                 }
             } else {
                 let mut matched_groups: BTreeSet<usize> = BTreeSet::new();
@@ -248,7 +252,7 @@ impl VertexGeminiProvider {
         let entry_to_index: HashMap<u64, usize> = messages
             .iter()
             .enumerate()
-            .map(|(i, m)| (m.entry_id, i))
+            .map(|(i, msg)| (msg.entry_id, i))
             .collect();
 
         let mut leading_sys_end: Option<usize> = None;
@@ -260,12 +264,14 @@ impl VertexGeminiProvider {
                 break;
             }
         }
-        if let Some(end_idx) = leading_sys_end {
+        if let Some((first_msg, end_msg)) =
+            leading_sys_end.and_then(|end_idx| messages.first().zip(messages.get(end_idx)))
+        {
             push_unique_span(
                 &mut protected_spans,
                 SpanRange {
-                    start_entry: messages[0].entry_id,
-                    end_entry: messages[end_idx].entry_id,
+                    start_entry: first_msg.entry_id,
+                    end_entry: end_msg.entry_id,
                 },
             );
         }
@@ -293,9 +299,9 @@ impl VertexGeminiProvider {
 
         for (idx, msg) in messages.iter().enumerate() {
             if msg.role == MessageRole::Assistant
-                && msg.content.iter().any(|b| {
+                && msg.content.iter().any(|block| {
                     matches!(
-                        b,
+                        block,
                         ContentBlock::Reasoning {
                             signature: Some(sig),
                             ..
@@ -520,22 +526,19 @@ fn estimate_plan_token_cost(config: &VertexGeminiConfig, plan: &ProviderRequestP
     for msg in &plan.messages {
         for block in &msg.content {
             match block {
-                ContentBlock::Text { text } => {
-                    total_bytes = total_bytes.saturating_add(text.len() as u64);
-                }
-                ContentBlock::Reasoning { text, .. } => {
+                ContentBlock::Text { text } | ContentBlock::Reasoning { text, .. } => {
                     total_bytes = total_bytes.saturating_add(text.len() as u64);
                 }
                 ContentBlock::ToolCall(spec) => {
                     total_bytes = total_bytes.saturating_add(spec.tool_name.len() as u64);
-                    if let Ok(s) = serde_json::to_string(&spec.arguments_json) {
-                        total_bytes = total_bytes.saturating_add(s.len() as u64);
+                    if let Ok(json) = serde_json::to_string(&spec.arguments_json) {
+                        total_bytes = total_bytes.saturating_add(json.len() as u64);
                     }
                 }
                 ContentBlock::ToolResult(res) => {
                     total_bytes = total_bytes.saturating_add(res.tool_name.len() as u64);
-                    if let Ok(s) = serde_json::to_string(&res.outcome) {
-                        total_bytes = total_bytes.saturating_add(s.len() as u64);
+                    if let Ok(json) = serde_json::to_string(&res.outcome) {
+                        total_bytes = total_bytes.saturating_add(json.len() as u64);
                     }
                 }
                 ContentBlock::ImageRef { media_type, .. } => {
@@ -545,8 +548,8 @@ fn estimate_plan_token_cost(config: &VertexGeminiConfig, plan: &ProviderRequestP
                     media_type, label, ..
                 } => {
                     total_bytes = total_bytes.saturating_add(media_type.len() as u64);
-                    if let Some(l) = label {
-                        total_bytes = total_bytes.saturating_add(l.len() as u64);
+                    if let Some(label) = label {
+                        total_bytes = total_bytes.saturating_add(label.len() as u64);
                     }
                 }
                 ContentBlock::Redacted { reason, .. } => {
@@ -560,8 +563,8 @@ fn estimate_plan_token_cost(config: &VertexGeminiConfig, plan: &ProviderRequestP
         total_bytes = total_bytes
             .saturating_add(tool.tool_id.len() as u64)
             .saturating_add(tool.description.len() as u64);
-        if let Ok(s) = serde_json::to_string(&tool.input_schema_json) {
-            total_bytes = total_bytes.saturating_add(s.len() as u64);
+        if let Ok(json) = serde_json::to_string(&tool.input_schema_json) {
+            total_bytes = total_bytes.saturating_add(json.len() as u64);
         }
     }
 
@@ -589,15 +592,19 @@ fn parse_http_error_excerpt(body: &[u8]) -> (Option<String>, String) {
     (None, truncate_utf8(text.trim(), 512))
 }
 
-fn truncate_utf8(s: &str, max_bytes: usize) -> String {
-    if s.len() <= max_bytes {
-        return s.to_owned();
+fn truncate_utf8(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
     }
     let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
+    while end > 0 && !text.is_char_boundary(end) {
         end -= 1;
     }
-    let mut out = s[..end].to_owned();
+    #[expect(
+        clippy::string_slice,
+        reason = "end is below text.len() and was walked back to a char boundary"
+    )]
+    let mut out = text[..end].to_owned();
     out.push_str("...");
     out
 }

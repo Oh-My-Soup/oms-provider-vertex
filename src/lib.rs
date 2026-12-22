@@ -9,7 +9,7 @@
 //!   (`us`/`eu`), and validated Private Service Connect / VPC `endpoint_override` URLs.
 //!   Rejects path traversal (`..`, `/`, `?`, `#`, whitespace) and `?key=` query parameters
 //!   fail-closed.
-//! - **Brokered OAuth2 HTTP & Credential Isolation (`R19`, `B5`)**: Injects OAuth2
+//! - **Brokered `OAuth2` HTTP & Credential Isolation (`R19`, `B5`)**: Injects `OAuth2`
 //!   `Authorization: Bearer <token>` exclusively at the [`oms_sdk::HttpCredentialBroker`]
 //!   boundary via opaque [`oms_contracts::SecretHandleId`], supports optional
 //!   `x-goog-user-project` quota project headers, and enforces `RedirectPolicy::DenyAll`.
