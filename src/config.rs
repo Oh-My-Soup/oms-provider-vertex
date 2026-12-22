@@ -656,8 +656,9 @@ fn resolve_vertex_base_url(config: &VertexGeminiConfig) -> Result<String, Vertex
                 ));
             }
         }
+        // The URL is not shown, because it can contain a password or a key.
         let parsed = Url::parse(trimmed).map_err(|err| {
-            VertexError::InvalidConfig(format!("invalid endpoint_override `{trimmed}`: {err}"))
+            VertexError::InvalidConfig(format!("invalid endpoint_override: {err}"))
         })?;
         match parsed.scheme() {
             "https" | "http" => {}

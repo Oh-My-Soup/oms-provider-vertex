@@ -2167,3 +2167,12 @@ async fn a_reply_that_was_broken_off_is_not_reported_as_complete() {
         assert_eq!(!reply.assistant_content.is_empty(), keeps_text, "{reason}");
     }
 }
+
+#[test]
+fn an_endpoint_error_does_not_show_the_endpoint() {
+    // The slash ends the host, so the rest of the password is read as a port.
+    let config = stream_config().with_endpoint_override("https://user:hunter2/x@llm.example.com");
+    let message = config.validate().unwrap_err().to_string();
+    assert!(message.contains("invalid endpoint_override"), "{message}");
+    assert!(!message.contains("hunter2"), "{message}");
+}
