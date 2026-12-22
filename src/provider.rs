@@ -2,18 +2,12 @@
 //! strictly over the brokered [`oms_sdk::HttpCredentialBroker`] boundary
 //! (RFC-0001 v5 §4.3, §4.4 Slot 1, R9–R11, R19, B4, B5).
 
-use crate::config::{
-    Clock, EpochProvider, LogicalCallIdAllocator, StaticEpochProvider, SystemClock,
-    VertexGeminiConfig, VertexServiceTier, PROVIDER_ID,
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    fmt,
+    sync::Arc,
 };
-use crate::encode::{
-    encode_vertex_request_with_options, ContributionResolver, EncodeOptions, EncodedVertexRequest,
-};
-use crate::error::VertexError;
-use crate::parse::{
-    is_sse_response, parse_vertex_body, parse_vertex_stream, ParseContext,
-};
-use crate::replay::{InMemoryReplayPayloadStore, ReplayPayloadStore};
+
 use async_trait::async_trait;
 use oms_contracts::{
     ContentBlock, ExecutionOwner, HttpBrokerRequest, LogicalCallId, MessageRole,
@@ -22,10 +16,21 @@ use oms_contracts::{
 };
 use oms_sdk::{HttpCredentialBroker, Provider, SdkError};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fmt;
-use std::sync::Arc;
 use tokio::sync::mpsc;
+
+use crate::{
+    config::{
+        Clock, EpochProvider, LogicalCallIdAllocator, PROVIDER_ID, StaticEpochProvider,
+        SystemClock, VertexGeminiConfig, VertexServiceTier,
+    },
+    encode::{
+        ContributionResolver, EncodeOptions, EncodedVertexRequest,
+        encode_vertex_request_with_options,
+    },
+    error::VertexError,
+    parse::{ParseContext, is_sse_response, parse_vertex_body, parse_vertex_stream},
+    replay::{InMemoryReplayPayloadStore, ReplayPayloadStore},
+};
 
 /// Google Vertex AI Gemini streaming provider (OMS v2 Slot 1).
 ///
@@ -570,7 +575,11 @@ fn parse_http_error_excerpt(body: &[u8]) -> (Option<String>, String) {
                 .get("status")
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned)
-                .or_else(|| err.get("code").and_then(Value::as_i64).map(|n| n.to_string()));
+                .or_else(|| {
+                    err.get("code")
+                        .and_then(Value::as_i64)
+                        .map(|n| n.to_string())
+                });
             if let Some(msg) = err.get("message").and_then(Value::as_str) {
                 return (code, truncate_utf8(msg, 512));
             }

@@ -35,29 +35,29 @@ pub mod provider;
 pub mod replay;
 
 pub use config::{
-    resolve_vertex_endpoint, validate_location_str, validate_model_id, validate_project_id,
-    validate_publisher, AtomicEpochProvider, Clock, EpochProvider, EpochSnapshot, FixedClock,
-    LogicalCallIdAllocator, StaticEpochProvider, SystemClock, VertexGeminiConfig, VertexLocation,
+    AtomicEpochProvider, Clock, DEFAULT_COMPAT_CLASS, DEFAULT_ENCODING_REV, DEFAULT_TIMEOUT_MS,
+    DEFAULT_VERTEX_API_VERSION, DEFAULT_VERTEX_PUBLISHER, EpochProvider, EpochSnapshot, FixedClock,
+    GOOGLE_VERTEX_API_FAMILY, LogicalCallIdAllocator, PROVIDER_ID, PROVIDER_MODULE_ID,
+    PROVIDER_VERSION, StaticEpochProvider, SystemClock, VertexGeminiConfig, VertexLocation,
     VertexSafetySetting, VertexServiceTier, VertexThinkingConfig, VertexThinkingLevel,
-    DEFAULT_COMPAT_CLASS, DEFAULT_ENCODING_REV, DEFAULT_TIMEOUT_MS, DEFAULT_VERTEX_API_VERSION,
-    DEFAULT_VERTEX_PUBLISHER, GOOGLE_VERTEX_API_FAMILY, PROVIDER_ID, PROVIDER_MODULE_ID,
-    PROVIDER_VERSION,
+    resolve_vertex_endpoint, validate_location_str, validate_model_id, validate_project_id,
+    validate_publisher,
 };
 pub use encode::{
+    ContributionResolver, EncodeOptions, EncodedVertexRequest, InMemoryContributionResolver,
     compute_projection_digest, effective_model, encode_function_declaration, encode_tool_outcome,
-    encode_vertex_request, encode_vertex_request_with_options, ContributionResolver, EncodeOptions,
-    EncodedVertexRequest, InMemoryContributionResolver,
+    encode_vertex_request, encode_vertex_request_with_options,
 };
 pub use error::{MalformedCorrelationKind, VertexError};
 pub use oms_contracts::ProviderEvent as ProviderStreamEvent;
 pub use oms_sdk::Provider as ModelProvider;
 pub use parse::{
-    is_sse_response, parse_vertex_body, parse_vertex_chunks, parse_vertex_stream, ParseContext,
-    VertexSseParser,
+    ParseContext, VertexSseParser, is_sse_response, parse_vertex_body, parse_vertex_chunks,
+    parse_vertex_stream,
 };
 pub use provider::VertexGeminiProvider;
 pub use replay::{
-    load_verified_payload, store_verified_payload, InMemoryReplayPayloadStore, ReplayPayloadStore,
-    VertexCallCorrelation, VertexCorrelationPayload, VertexSignedBlocksPayload,
-    VertexSignedPartKind, VertexSignedPartRecord,
+    InMemoryReplayPayloadStore, ReplayPayloadStore, VertexCallCorrelation,
+    VertexCorrelationPayload, VertexSignedBlocksPayload, VertexSignedPartKind,
+    VertexSignedPartRecord, load_verified_payload, store_verified_payload,
 };

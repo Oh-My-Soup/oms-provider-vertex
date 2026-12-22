@@ -2,13 +2,14 @@
 //! `thoughtSignature` blocks and positional/explicit function call correlation metadata
 //! (RFC-0001 v5 §4.4 Slot 1, R9, B4).
 
-use crate::error::VertexError;
+use std::{collections::BTreeMap, sync::RwLock};
+
 use oms_contracts::{
     BlobRef, ContentDigest, ExecutionOwner, LogicalCallId, ProviderCallId, TurnId,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::sync::RwLock;
+
+use crate::error::VertexError;
 
 /// Content-addressed blob store used to persist and resolve immutable
 /// [`oms_contracts::ReplayAttachment`] payloads referenced by [`BlobRef`].

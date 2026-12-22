@@ -13,20 +13,25 @@
 //!   `functionResponse` parts ordered strictly in canonical `functionCall` order (supporting
 //!   both explicit `functionCall.id` and positional id-less Gemini correlation!).
 
-use crate::config::{resolve_vertex_endpoint, VertexGeminiConfig, PROVIDER_MODULE_ID};
-use crate::error::{MalformedCorrelationKind, VertexError};
-use crate::replay::{
-    load_verified_payload, ReplayPayloadStore, VertexCallCorrelation, VertexCorrelationPayload,
-    VertexSignedBlocksPayload, VertexSignedPartKind, VertexSignedPartRecord,
-};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
 use oms_contracts::{
     BlobRef, CanonicalMessage, ContentBlock, ContentDigest, ExecutionOwner, InjectionReceipt,
     LogicalCallId, MessageRole, PromptRegion, ProviderCallId, ProviderRequestPlan,
     ReplayCompatibilityKey, ReplayMode, ToolCallSpec, ToolDescriptor, ToolOutcome, ToolResultBlock,
     TurnId,
 };
-use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use serde_json::{Map, Value, json};
+
+use crate::{
+    config::{PROVIDER_MODULE_ID, VertexGeminiConfig, resolve_vertex_endpoint},
+    error::{MalformedCorrelationKind, VertexError},
+    replay::{
+        ReplayPayloadStore, VertexCallCorrelation, VertexCorrelationPayload,
+        VertexSignedBlocksPayload, VertexSignedPartKind, VertexSignedPartRecord,
+        load_verified_payload,
+    },
+};
 
 /// Optional resolver for frozen [`InjectionReceipt`] payload bytes not already inlined
 /// inside [`ProviderRequestPlan::messages`].
@@ -105,7 +110,10 @@ pub struct EncodedVertexRequest {
 }
 
 /// Resolve effective model identifier (`plan.model` falls back to `config.model`).
-pub fn effective_model<'a>(config: &'a VertexGeminiConfig, plan: &'a ProviderRequestPlan) -> &'a str {
+pub fn effective_model<'a>(
+    config: &'a VertexGeminiConfig,
+    plan: &'a ProviderRequestPlan,
+) -> &'a str {
     let plan_model = plan.model.trim();
     if plan_model.is_empty() {
         config.model.trim()
@@ -171,11 +179,16 @@ pub fn compute_projection_digest(
         })
         .collect();
     prefix_receipts.sort_by(|a, b| {
-        (a.placement, a.ordering_key.as_str(), a.injection_id.as_str()).cmp(&(
-            b.placement,
-            b.ordering_key.as_str(),
-            b.injection_id.as_str(),
-        ))
+        (
+            a.placement,
+            a.ordering_key.as_str(),
+            a.injection_id.as_str(),
+        )
+            .cmp(&(
+                b.placement,
+                b.ordering_key.as_str(),
+                b.injection_id.as_str(),
+            ))
     });
     let receipts_fingerprint: Vec<Value> = prefix_receipts
         .into_iter()
@@ -606,8 +619,7 @@ pub fn encode_vertex_request_with_options(
     }
 
     let body_val = Value::Object(body);
-    let body_bytes =
-        serde_json::to_vec(&body_val).map_err(|e| VertexError::Json(e.to_string()))?;
+    let body_bytes = serde_json::to_vec(&body_val).map_err(|e| VertexError::Json(e.to_string()))?;
 
     Ok(EncodedVertexRequest {
         endpoint_url,
@@ -727,7 +739,10 @@ fn encode_function_call_part(
         return Err(VertexError::MalformedNativeCorrelation {
             kind: MalformedCorrelationKind::MissingOrEmptyFunctionName,
             logical_call_ids: vec![spec.logical_call_id],
-            native_call_id: spec.provider_call_id.as_ref().map(|id| id.as_str().to_owned()),
+            native_call_id: spec
+                .provider_call_id
+                .as_ref()
+                .map(|id| id.as_str().to_owned()),
             detail: format!(
                 "cannot replay host functionCall ({}) with empty tool_name",
                 spec.logical_call_id
@@ -1026,11 +1041,16 @@ fn collect_extra_contributions(
 
     let mut ordered: Vec<&InjectionReceipt> = plan.rendered_contributions.iter().collect();
     ordered.sort_by(|a, b| {
-        (a.placement, a.ordering_key.as_str(), a.injection_id.as_str()).cmp(&(
-            b.placement,
-            b.ordering_key.as_str(),
-            b.injection_id.as_str(),
-        ))
+        (
+            a.placement,
+            a.ordering_key.as_str(),
+            a.injection_id.as_str(),
+        )
+            .cmp(&(
+                b.placement,
+                b.ordering_key.as_str(),
+                b.injection_id.as_str(),
+            ))
     });
 
     let mut seen_keys: HashSet<(&str, &str)> = HashSet::new();

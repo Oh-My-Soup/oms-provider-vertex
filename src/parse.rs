@@ -2,21 +2,26 @@
 //! verbatim `thoughtSignature` capture, safety/recitation/prohibited-content isolation,
 //! `usageMetadata` extraction, and RFC-0001 B4 explicit/positional function-call correlation.
 
-use crate::config::{LogicalCallIdAllocator, PROVIDER_MODULE_ID};
-use crate::error::{MalformedCorrelationKind, VertexError};
-use crate::replay::{
-    store_verified_payload, ReplayPayloadStore, VertexCallCorrelation, VertexCorrelationPayload,
-    VertexSignedBlocksPayload, VertexSignedPartKind, VertexSignedPartRecord,
-};
-use oms_contracts::{
-    ContentBlock, ContentDigest, ExecutionOwner, LogicalCallId, ModuleId, ProviderCallId,
-    ProviderEvent, ProviderFinishReason, ProviderTurnResult, ReplayAttachment,
-    ReplayCompatibilityKey, ReplayMode, TokenUsage, ToolCallSpec, TurnId,
-    PROVIDER_ATTACHMENT_VERSION,
-};
-use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
+
+use oms_contracts::{
+    ContentBlock, ContentDigest, ExecutionOwner, LogicalCallId, ModuleId,
+    PROVIDER_ATTACHMENT_VERSION, ProviderCallId, ProviderEvent, ProviderFinishReason,
+    ProviderTurnResult, ReplayAttachment, ReplayCompatibilityKey, ReplayMode, TokenUsage,
+    ToolCallSpec, TurnId,
+};
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
+
+use crate::{
+    config::{LogicalCallIdAllocator, PROVIDER_MODULE_ID},
+    error::{MalformedCorrelationKind, VertexError},
+    replay::{
+        ReplayPayloadStore, VertexCallCorrelation, VertexCorrelationPayload,
+        VertexSignedBlocksPayload, VertexSignedPartKind, VertexSignedPartRecord,
+        store_verified_payload,
+    },
+};
 
 /// Contextual metadata needed to mint durable [`ReplayAttachment`]s during Vertex response parsing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,7 +140,9 @@ impl VertexSseParser {
             }
             let line = std::str::from_utf8(line_bytes)
                 .map_err(|e| {
-                    VertexError::MalformedResponse(format!("Vertex SSE line is not valid UTF-8: {e}"))
+                    VertexError::MalformedResponse(format!(
+                        "Vertex SSE line is not valid UTF-8: {e}"
+                    ))
                 })?
                 .to_owned();
             cursor = nl_idx + 1;
@@ -758,7 +765,11 @@ async fn finalize_turn(
         replay_store,
     )?;
     for att in &replay_attachments {
-        send_event(event_tx, ProviderEvent::ReplayAttachmentProduced(att.clone())).await?;
+        send_event(
+            event_tx,
+            ProviderEvent::ReplayAttachmentProduced(att.clone()),
+        )
+        .await?;
     }
 
     let finish_reason = determine_finish_reason(has_host_tool_calls, acc.finish_reason.as_deref());
@@ -1003,7 +1014,11 @@ fn extract_error_fields(err_val: Option<&Value>, default_msg: &str) -> (Option<S
         .get("status")
         .and_then(Value::as_str)
         .map(ToOwned::to_owned)
-        .or_else(|| val.get("code").and_then(Value::as_i64).map(|n| n.to_string()));
+        .or_else(|| {
+            val.get("code")
+                .and_then(Value::as_i64)
+                .map(|n| n.to_string())
+        });
     let message = val
         .get("message")
         .and_then(Value::as_str)

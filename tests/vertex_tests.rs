@@ -3,6 +3,11 @@
 
 #![forbid(unsafe_code)]
 
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+};
+
 use oms_contracts::{
     ApprovalSeverity, AttemptId, AuthorizationDomain, BlobRef, BranchId, CanonicalMessage,
     CapabilitySpec, ContentBlock, ContentDigest, ContractSlot, ExecutionOwner, LogicalCallId,
@@ -13,24 +18,24 @@ use oms_contracts::{
     ToolOutcome, ToolOutput, ToolResultBlock, TrustClass, TurnId,
 };
 use oms_provider_vertex::{
-    encode_vertex_request_with_options, parse_vertex_chunks, resolve_vertex_endpoint,
-    EncodeOptions, FixedClock, InMemoryReplayPayloadStore, LogicalCallIdAllocator,
-    MalformedCorrelationKind, ParseContext, ReplayPayloadStore, VertexError, VertexGeminiConfig,
-    VertexGeminiProvider, VertexLocation, VertexSafetySetting, VertexServiceTier,
-    VertexThinkingConfig, VertexThinkingLevel, GOOGLE_VERTEX_API_FAMILY, PROVIDER_ID,
-    PROVIDER_MODULE_ID,
+    EncodeOptions, FixedClock, GOOGLE_VERTEX_API_FAMILY, InMemoryReplayPayloadStore,
+    LogicalCallIdAllocator, MalformedCorrelationKind, PROVIDER_ID, PROVIDER_MODULE_ID,
+    ParseContext, ReplayPayloadStore, VertexError, VertexGeminiConfig, VertexGeminiProvider,
+    VertexLocation, VertexSafetySetting, VertexServiceTier, VertexThinkingConfig,
+    VertexThinkingLevel, encode_vertex_request_with_options, parse_vertex_chunks,
+    resolve_vertex_endpoint,
 };
 use oms_sdk::{Provider, SdkError};
 use oms_security_runtime::{
-    canonical_origin, BrokerSecretEntry, LiveEpochFence, ProtectedSecret,
-    ScopedHttpCredentialBroker, StreamingLiteralRedactor,
+    BrokerSecretEntry, LiveEpochFence, ProtectedSecret, ScopedHttpCredentialBroker,
+    StreamingLiteralRedactor, canonical_origin,
 };
-use serde_json::{json, Value};
-use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::mpsc,
+};
 use url::Url;
 
 // ============================================================================
@@ -118,7 +123,11 @@ fn build_scoped_broker(
     endpoint_url: &str,
     handle_name: &str,
     oauth_token_literal: &str,
-) -> (SecretHandleId, BrokerSecretEntry, Arc<ScopedHttpCredentialBroker>) {
+) -> (
+    SecretHandleId,
+    BrokerSecretEntry,
+    Arc<ScopedHttpCredentialBroker>,
+) {
     let parsed = Url::parse(endpoint_url).expect("valid endpoint url");
     let origin = canonical_origin(&parsed).expect("canonical origin");
     let handle = SecretHandleId::new(handle_name).expect("valid handle");
@@ -141,7 +150,9 @@ fn build_scoped_broker(
     let broker = ScopedHttpCredentialBroker::new(LiveEpochFence::initial())
         .expect("broker")
         .with_redactor(redactor);
-    broker.register_secret(entry.clone()).expect("register secret");
+    broker
+        .register_secret(entry.clone())
+        .expect("register secret");
 
     (handle, entry, Arc::new(broker))
 }
@@ -306,7 +317,10 @@ fn test_1_regional_vs_global_endpoint_builder_and_r19_injection_rejection() {
             handle.clone(),
         );
         assert!(
-            matches!(resolve_vertex_endpoint(&bad, None), Err(VertexError::InvalidConfig(_))),
+            matches!(
+                resolve_vertex_endpoint(&bad, None),
+                Err(VertexError::InvalidConfig(_))
+            ),
             "expected InvalidConfig for project_id `{bad_project}`"
         );
     }
@@ -331,7 +345,10 @@ fn test_1_regional_vs_global_endpoint_builder_and_r19_injection_rejection() {
             handle.clone(),
         );
         assert!(
-            matches!(resolve_vertex_endpoint(&bad, None), Err(VertexError::InvalidConfig(_))),
+            matches!(
+                resolve_vertex_endpoint(&bad, None),
+                Err(VertexError::InvalidConfig(_))
+            ),
             "expected InvalidConfig for location `{bad_loc}`"
         );
     }
@@ -353,7 +370,10 @@ fn test_1_regional_vs_global_endpoint_builder_and_r19_injection_rejection() {
             handle.clone(),
         );
         assert!(
-            matches!(resolve_vertex_endpoint(&bad, None), Err(VertexError::InvalidConfig(_))),
+            matches!(
+                resolve_vertex_endpoint(&bad, None),
+                Err(VertexError::InvalidConfig(_))
+            ),
             "expected InvalidConfig for model_id `{bad_model}`"
         );
     }
@@ -368,7 +388,10 @@ fn test_1_regional_vs_global_endpoint_builder_and_r19_injection_rejection() {
     ] {
         let bad = cfg_global.clone().with_endpoint_override(bad_override);
         assert!(
-            matches!(resolve_vertex_endpoint(&bad, None), Err(VertexError::InvalidConfig(_))),
+            matches!(
+                resolve_vertex_endpoint(&bad, None),
+                Err(VertexError::InvalidConfig(_))
+            ),
             "expected InvalidConfig for endpoint_override `{bad_override}`"
         );
     }
@@ -377,7 +400,10 @@ fn test_1_regional_vs_global_endpoint_builder_and_r19_injection_rejection() {
     let bad_redir = cfg_global.with_redirect_policy(RedirectPolicy::AllowListedOrigins {
         origins: vec!["https://evil.example.com".to_owned()],
     });
-    assert!(matches!(bad_redir.validate(), Err(VertexError::InvalidConfig(_))));
+    assert!(matches!(
+        bad_redir.validate(),
+        Err(VertexError::InvalidConfig(_))
+    ));
 }
 
 // ============================================================================
@@ -524,7 +550,13 @@ async fn test_2_live_http_oauth_bearer_quota_project_and_thought_signature_repla
         "gemini-2.5-pro",
         vec![
             plan1.messages[0].clone(),
-            mk_msg(2, Some(1), 1, MessageRole::Assistant, res1.assistant_content),
+            mk_msg(
+                2,
+                Some(1),
+                1,
+                MessageRole::Assistant,
+                res1.assistant_content,
+            ),
             mk_msg(
                 3,
                 Some(2),
@@ -609,8 +641,14 @@ async fn test_2_live_http_oauth_bearer_quota_project_and_thought_signature_repla
 
     // Verify Turn 1 body: thinkingConfig, labels, safetySettings, systemInstruction, tools.
     let body1: Value = serde_json::from_slice(&reqs[0].body).unwrap();
-    assert_eq!(body1["generationConfig"]["thinkingConfig"]["includeThoughts"], true);
-    assert_eq!(body1["generationConfig"]["thinkingConfig"]["thinkingBudget"], 2048);
+    assert_eq!(
+        body1["generationConfig"]["thinkingConfig"]["includeThoughts"],
+        true
+    );
+    assert_eq!(
+        body1["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+        2048
+    );
     assert_eq!(body1["labels"]["env"], "prod");
     assert_eq!(body1["labels"]["team"], "oms");
     assert_eq!(body1["safetySettings"].as_array().unwrap().len(), 4);
@@ -698,7 +736,13 @@ async fn test_3_positional_and_explicit_b4_correlation() {
                     text: "Check files".to_owned(),
                 }],
             ),
-            mk_msg(2, Some(1), 1, MessageRole::Assistant, res_pos.assistant_content),
+            mk_msg(
+                2,
+                Some(1),
+                1,
+                MessageRole::Assistant,
+                res_pos.assistant_content,
+            ),
             mk_msg(
                 3,
                 Some(2),
@@ -794,9 +838,10 @@ async fn test_3_positional_and_explicit_b4_correlation() {
         }
         other => panic!("expected DuplicateExplicitCallId, got {other:?}"),
     }
-    assert!(!events_dup
-        .iter()
-        .any(|e| matches!(e, ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_))));
+    assert!(!events_dup.iter().any(|e| matches!(
+        e,
+        ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_)
+    )));
 
     // Case C: Empty explicit `functionCall.id` and missing `functionCall.name` rejected fail-closed!
     let sse_empty_id = concat!(
@@ -1152,15 +1197,21 @@ fn test_7_oms_module_toml_manifest_contract_validation() {
 
     let iface = &manifest.interfaces[0];
     assert_eq!(iface.slot, ContractSlot::Provider);
-    assert!(iface
-        .negotiated_features
-        .contains(&"thought_signature_replay".to_owned()));
-    assert!(iface
-        .negotiated_features
-        .contains(&"safety_isolation".to_owned()));
-    assert!(iface
-        .negotiated_features
-        .contains(&"vertex_regional_routing".to_owned()));
+    assert!(
+        iface
+            .negotiated_features
+            .contains(&"thought_signature_replay".to_owned())
+    );
+    assert!(
+        iface
+            .negotiated_features
+            .contains(&"safety_isolation".to_owned())
+    );
+    assert!(
+        iface
+            .negotiated_features
+            .contains(&"vertex_regional_routing".to_owned())
+    );
 
     let net_caps: Vec<_> = iface
         .capabilities
@@ -1281,8 +1332,18 @@ async fn test_8_projection_constraints_and_replay_store_integrity() {
 
     let constraints = provider.projection_constraints(&plan).await.unwrap();
     assert_eq!(constraints.atomic_exchange_groups, vec![vec![3, 4]]);
-    assert!(constraints.protected_spans.iter().any(|s| s.start_entry == 1 && s.end_entry == 1));
-    assert!(constraints.protected_spans.iter().any(|s| s.start_entry == 3 && s.end_entry == 4));
+    assert!(
+        constraints
+            .protected_spans
+            .iter()
+            .any(|s| s.start_entry == 1 && s.end_entry == 1)
+    );
+    assert!(
+        constraints
+            .protected_spans
+            .iter()
+            .any(|s| s.start_entry == 3 && s.end_entry == 4)
+    );
     assert!(constraints.estimated_input_cost > 0);
 
     // Verify tampered SignedBlock payload fails SHA-256 verification fail-closed!
