@@ -411,7 +411,7 @@ async fn ingest_part(
                 Some(PartState::Thought {
                     thought_signature: existing_sig,
                     ..
-                }) if existing_sig.is_none() || thought_sig.is_none() || existing_sig == &thought_sig
+                }) if existing_sig.is_none() || existing_sig == &thought_sig
             );
 
         if can_coalesce {
@@ -451,7 +451,7 @@ async fn ingest_part(
                 Some(PartState::Text {
                     thought_signature: existing_sig,
                     ..
-                }) if existing_sig.is_none() || thought_sig.is_none() || existing_sig == &thought_sig
+                }) if existing_sig.is_none() || existing_sig == &thought_sig
             );
         if can_coalesce {
             if let Some(PartState::Text {

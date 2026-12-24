@@ -2176,3 +2176,217 @@ fn an_endpoint_error_does_not_show_the_endpoint() {
     assert!(message.contains("invalid endpoint_override"), "{message}");
     assert!(!message.contains("hunter2"), "{message}");
 }
+
+#[tokio::test]
+async fn unsigned_chunks_do_not_merge_into_already_signed_parts() {
+    let run_and_replay = |sse_frames: &[Value]| {
+        let body = sse_body(sse_frames);
+        async move {
+            let (provider, sender) =
+                streaming_provider(200, Some("text/event-stream"), vec![Ok(body.into_bytes())]);
+            drop(sender);
+            let (tx, _rx) = mpsc::channel(32);
+            let reply = provider.stream_turn(first_plan(), tx).await.unwrap();
+            let assistant = mk_msg(
+                2,
+                Some(1),
+                1,
+                MessageRole::Assistant,
+                reply.assistant_content.clone(),
+            );
+            let mut plan = mk_plan(
+                2,
+                "gemini-2.5-pro",
+                vec![first_message(), assistant],
+                Vec::new(),
+            );
+            plan.replay_attachments
+                .clone_from(&reply.replay_attachments);
+            let replayed_parts = encode_vertex_request_with_options(
+                provider.config(),
+                &plan,
+                &EncodeOptions::new().with_replay_store(provider.replay_store().as_ref()),
+            )
+            .unwrap()
+            .body["contents"][1]["parts"]
+                .clone();
+            (reply, replayed_parts)
+        }
+    };
+
+    // Case 1: Two signed thought parts streamed across chunks must stay separate.
+    let thought_frames = [
+        json!({ "candidates": [{ "content": { "parts": [
+            { "thought": true, "text": "First thought.", "thoughtSignature": "sig_thought_first" }
+        ] } }] }),
+        json!({ "candidates": [{ "content": { "parts": [
+            { "thought": true, "text": "Second thought " }
+        ] } }] }),
+        json!({ "candidates": [{ "finishReason": "STOP", "content": { "parts": [
+            { "thought": true, "text": "done.", "thoughtSignature": "sig_thought_second" }
+        ] } }] }),
+    ];
+    let (thought_reply, thought_replayed) = run_and_replay(&thought_frames).await;
+    assert_eq!(
+        thought_reply.assistant_content,
+        vec![
+            ContentBlock::Reasoning {
+                text: "First thought.".to_owned(),
+                signature: Some("sig_thought_first".to_owned()),
+            },
+            ContentBlock::Reasoning {
+                text: "Second thought done.".to_owned(),
+                signature: Some("sig_thought_second".to_owned()),
+            },
+        ]
+    );
+    let expected_thought_parts = json!([
+        { "thought": true, "text": "First thought.", "thoughtSignature": "sig_thought_first" },
+        { "thought": true, "text": "Second thought done.", "thoughtSignature": "sig_thought_second" }
+    ]);
+    assert_eq!(thought_replayed, expected_thought_parts);
+
+    // Case 2: An empty signed text carrier followed by unsigned visible text must stay separate,
+    // matching single-chunk JSON replay.
+    let carrier_frames = [
+        json!({ "candidates": [{ "content": { "parts": [
+            { "text": "", "thoughtSignature": "sig_carrier" }
+        ] } }] }),
+        json!({ "candidates": [{ "content": { "parts": [
+            { "text": "Visible " }
+        ] } }] }),
+        json!({ "candidates": [{ "finishReason": "STOP", "content": { "parts": [
+            { "text": "answer." }
+        ] } }] }),
+    ];
+    let (carrier_reply, carrier_replayed) = run_and_replay(&carrier_frames).await;
+    assert_eq!(
+        carrier_reply.assistant_content,
+        vec![ContentBlock::Text {
+            text: "Visible answer.".to_owned(),
+        }]
+    );
+    let expected_carrier_parts = json!([
+        { "text": "", "thoughtSignature": "sig_carrier" },
+        { "text": "Visible answer." }
+    ]);
+    assert_eq!(carrier_replayed, expected_carrier_parts);
+
+    // Compare directly against single-chunk JSON body parsing for chunk-boundary invariance.
+    let single_chunk_json = json!({ "candidates": [{
+        "content": { "parts": expected_carrier_parts },
+        "finishReason": "STOP"
+    }] });
+    let (json_provider, json_sender) = streaming_provider(
+        200,
+        Some("application/json"),
+        vec![Ok(single_chunk_json.to_string().into_bytes())],
+    );
+    drop(json_sender);
+    let (json_tx, _json_rx) = mpsc::channel(32);
+    let json_reply = json_provider
+        .stream_turn(first_plan(), json_tx)
+        .await
+        .unwrap();
+    let json_assistant = mk_msg(
+        2,
+        Some(1),
+        1,
+        MessageRole::Assistant,
+        json_reply.assistant_content.clone(),
+    );
+    let mut json_plan = mk_plan(
+        2,
+        "gemini-2.5-pro",
+        vec![first_message(), json_assistant],
+        Vec::new(),
+    );
+    json_plan
+        .replay_attachments
+        .clone_from(&json_reply.replay_attachments);
+    let json_replayed = encode_vertex_request_with_options(
+        json_provider.config(),
+        &json_plan,
+        &EncodeOptions::new().with_replay_store(json_provider.replay_store().as_ref()),
+    )
+    .unwrap()
+    .body["contents"][1]["parts"]
+        .clone();
+    assert_eq!(
+        carrier_reply.assistant_content,
+        json_reply.assistant_content
+    );
+    assert_eq!(carrier_replayed, json_replayed);
+
+    // Case 3: Two signed text parts across chunks must not steal the second part's opening delta.
+    let text_frames = [
+        json!({ "candidates": [{ "content": { "parts": [
+            { "text": "Part one.", "thoughtSignature": "sig_text_first" }
+        ] } }] }),
+        json!({ "candidates": [{ "content": { "parts": [
+            { "text": "Part " }
+        ] } }] }),
+        json!({ "candidates": [{ "finishReason": "STOP", "content": { "parts": [
+            { "text": "two.", "thoughtSignature": "sig_text_second" }
+        ] } }] }),
+    ];
+    let (text_reply, text_replayed) = run_and_replay(&text_frames).await;
+    assert_eq!(
+        text_reply.assistant_content,
+        vec![
+            ContentBlock::Text {
+                text: "Part one.".to_owned(),
+            },
+            ContentBlock::Text {
+                text: "Part two.".to_owned(),
+            },
+        ]
+    );
+    assert_eq!(
+        text_replayed,
+        json!([
+            { "text": "Part one.", "thoughtSignature": "sig_text_first" },
+            { "text": "Part two.", "thoughtSignature": "sig_text_second" }
+        ])
+    );
+
+    // Case 4 (positive control): Unsigned deltas before their closing signature, repeated
+    // identical signatures, and trailing empty unsigned text chunks still coalesce cleanly.
+    let control_frames = [
+        json!({ "candidates": [{ "content": { "parts": [
+            { "thought": true, "text": "Open " }
+        ] } }] }),
+        json!({ "candidates": [{ "content": { "parts": [
+            { "thought": true, "text": "thought.", "thoughtSignature": "sig_open_thought" }
+        ] } }] }),
+        json!({ "candidates": [{ "content": { "parts": [
+            { "text": "Same ", "thoughtSignature": "sig_same_text" }
+        ] } }] }),
+        json!({ "candidates": [{ "content": { "parts": [
+            { "text": "sig.", "thoughtSignature": "sig_same_text" }
+        ] } }] }),
+        json!({ "candidates": [{ "finishReason": "STOP", "content": { "parts": [
+            { "text": "" }
+        ] } }] }),
+    ];
+    let (control_reply, control_replayed) = run_and_replay(&control_frames).await;
+    assert_eq!(
+        control_reply.assistant_content,
+        vec![
+            ContentBlock::Reasoning {
+                text: "Open thought.".to_owned(),
+                signature: Some("sig_open_thought".to_owned()),
+            },
+            ContentBlock::Text {
+                text: "Same sig.".to_owned(),
+            },
+        ]
+    );
+    assert_eq!(
+        control_replayed,
+        json!([
+            { "thought": true, "text": "Open thought.", "thoughtSignature": "sig_open_thought" },
+            { "text": "Same sig.", "thoughtSignature": "sig_same_text" }
+        ])
+    );
+}
