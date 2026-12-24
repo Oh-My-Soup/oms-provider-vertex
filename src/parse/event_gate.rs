@@ -9,7 +9,7 @@ use crate::error::VertexError;
 
 /// Returns `true` when `event` delivers observable assistant output or refusal diagnostics
 /// downstream; once emitted, pre-delta retry is strictly forbidden (`R9`, `R13`).
-pub(crate) const fn is_observable_output_event(event: &ProviderEvent) -> bool {
+const fn is_observable_output_event(event: &ProviderEvent) -> bool {
     matches!(
         event,
         ProviderEvent::TextDelta { .. }
@@ -30,7 +30,7 @@ pub(crate) enum EventSink<'a> {
 }
 
 impl EventSink<'_> {
-    pub(crate) async fn emit(&mut self, event: ProviderEvent) -> Result<(), VertexError> {
+    pub(super) async fn emit(&mut self, event: ProviderEvent) -> Result<(), VertexError> {
         match self {
             Self::Direct(event_tx) => send_direct(event_tx, event).await,
             Self::PreDeltaGated(gate) => gate.emit(event).await,
@@ -71,11 +71,11 @@ impl<'a> PreDeltaEventGate<'a> {
         }
     }
 
-    pub(crate) const fn emitted_any_delta(&self) -> bool {
+    const fn emitted_any_delta(&self) -> bool {
         self.emitted_any_delta
     }
 
-    pub(crate) async fn emit(&mut self, event: ProviderEvent) -> Result<(), VertexError> {
+    async fn emit(&mut self, event: ProviderEvent) -> Result<(), VertexError> {
         if self.event_tx.is_closed() {
             return Err(VertexError::StreamReceiverClosed);
         }
@@ -98,7 +98,7 @@ impl<'a> PreDeltaEventGate<'a> {
         Ok(())
     }
 
-    pub(crate) fn into_deferred(self) -> Vec<ProviderEvent> {
+    fn into_deferred(self) -> Vec<ProviderEvent> {
         self.deferred
     }
 }
