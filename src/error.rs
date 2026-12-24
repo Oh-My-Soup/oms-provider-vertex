@@ -2,10 +2,10 @@
 
 use std::fmt;
 
-use oms_contracts::{ContractError, LogicalCallId};
+use oms_contracts::{BlobRef, ContractError, LogicalCallId};
 use oms_provider_support::{
-    ErrorCodeField, JsonErrorFormat, LogicalCallIdsExhausted, ReplayDigestMismatch,
-    UnresolvedContribution,
+    ErrorCodeField, ImageEncodeError, JsonErrorFormat, LogicalCallIdsExhausted,
+    ReplayDigestMismatch, UnresolvedContribution,
 };
 use oms_sdk::SdkError;
 use thiserror::Error;
@@ -88,6 +88,15 @@ pub enum VertexError {
     #[error(transparent)]
     UnresolvedContribution(#[from] UnresolvedContribution),
 
+    /// Inline image MIME validation, size cap, digest verification, or payload resolution failed.
+    #[error("image encoding error: {0}")]
+    ImageEncode(#[from] ImageEncodeError),
+
+    /// Request contained an `ImageRef` block, but no [`oms_provider_support::ImagePayloadResolver`]
+    /// was configured on the provider or encoder.
+    #[error("no image payload resolver configured for image {blob_ref}")]
+    MissingImageResolver { blob_ref: BlobRef },
+
     /// JSON encoding or decoding failure.
     #[error("JSON codec error: {0}")]
     Json(String),
@@ -130,6 +139,16 @@ impl From<VertexError> for SdkError {
             VertexError::Broker(sdk_err) => sdk_err,
             VertexError::Contract(contract_err) => Self::Contract(contract_err),
             VertexError::InvalidConfig(msg) => Self::InvalidArgument(msg),
+            VertexError::ImageEncode(img_err) => match img_err {
+                ImageEncodeError::DigestMismatch(_) => Self::Internal(img_err.to_string()),
+                ImageEncodeError::MissingPayload { .. } => Self::NotFound(img_err.to_string()),
+                ImageEncodeError::UnsupportedMediaType { .. }
+                | ImageEncodeError::EmptyPayload { .. }
+                | ImageEncodeError::PayloadTooLarge { .. } => {
+                    Self::InvalidArgument(img_err.to_string())
+                }
+            },
+            VertexError::MissingImageResolver { .. } => Self::InvalidArgument(err.to_string()),
             VertexError::StreamReceiverClosed => {
                 Self::Cancelled("provider event receiver dropped".to_owned())
             }

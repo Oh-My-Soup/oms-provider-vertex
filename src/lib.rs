@@ -22,6 +22,20 @@
 //! - **Safety / Recitation / Prohibited Content Isolation**: Isolates `SAFETY`, `RECITATION`,
 //!   `PROHIBITED_CONTENT`, `MALFORMED_FUNCTION_CALL`, and `promptFeedback.blockReason` into
 //!   `ProviderEvent::RefusalDiagnostic` rather than canonical replay.
+//! - **Bounded Pre-Delta Transient HTTP & Empty-Completion Retry (`R9`, `R13`)**: Wraps pre-delta
+//!   HTTP dispatch in [`oms_provider_support::retry::execute_pre_delta_with_retry`] with a
+//!   configurable [`RetryPolicy`] (honoring `408`/`424`/`429`/`500`/`502`/`503`/`504`/`529` and
+//!   `Retry-After` headers plus benign empty-completion retries via
+//!   [`oms_provider_support::retry::evaluate_empty_completion_retry`]), strictly forbidding retries
+//!   once any assistant output delta has crossed downstream while preserving
+//!   `ScopedHttpCredentialBroker` and `RedirectPolicy::DenyAll` (`R19`).
+//! - **Native Multimodal `ImageRef` Wire Encoding**: Resolves [`oms_contracts::ContentBlock::ImageRef`]
+//!   via [`ImagePayloadResolver`] into Vertex Gemini `{"inlineData": {"mimeType": ..., "data": ...}}`
+//!   parts with fail-closed MIME allowlist, size-cap, and SHA-256 verification.
+//! - **Wave 0 [`oms_contracts::ModelRequestOptions`] Support**: Implements
+//!   [`oms_sdk::Provider::stream_turn_with_options`] mapping [`oms_contracts::SamplingParams`] into
+//!   `generationConfig` (`temperature`, `topP`, `topK`, `maxOutputTokens`, `stopSequences`) and
+//!   [`oms_contracts::ServiceTier`] onto `x-vertex-ai-llm-shared-request-type`.
 //! - **UTF-8-Safe Chunked SSE Parsing**: Incrementally buffers raw bytes across network
 //!   chunk boundaries so multi-byte UTF-8 characters split across frames decode losslessly.
 
@@ -38,15 +52,18 @@ pub use config::{
     AtomicEpochProvider, Clock, DEFAULT_COMPAT_CLASS, DEFAULT_ENCODING_REV, DEFAULT_TIMEOUT_MS,
     DEFAULT_VERTEX_API_VERSION, DEFAULT_VERTEX_PUBLISHER, EpochProvider, EpochSnapshot, FixedClock,
     GOOGLE_VERTEX_API_FAMILY, LogicalCallIdAllocator, PROVIDER_ID, PROVIDER_MODULE_ID,
-    PROVIDER_VERSION, StaticEpochProvider, SystemClock, VertexGeminiConfig, VertexLocation,
-    VertexSafetySetting, VertexServiceTier, VertexThinkingConfig, VertexThinkingLevel,
-    model_family, resolve_vertex_endpoint, validate_location_str, validate_model_id,
-    validate_project_id, validate_publisher,
+    PROVIDER_VERSION, RetryPolicy, StaticEpochProvider, SystemClock, VertexGeminiConfig,
+    VertexLocation, VertexSafetySetting, VertexServiceTier, VertexThinkingConfig,
+    VertexThinkingLevel, model_family, resolve_vertex_endpoint, validate_location_str,
+    validate_model_id, validate_project_id, validate_publisher,
 };
 pub use encode::{
-    ContributionResolver, EncodeOptions, EncodedVertexRequest, InMemoryContributionResolver,
-    compute_projection_digest, effective_model, encode_function_declaration, encode_tool_outcome,
-    encode_vertex_request, encode_vertex_request_with_options,
+    ALLOWED_IMAGE_MIME_TYPES, AllowedImageMime, ContributionResolver, EncodeOptions,
+    EncodedImageBlock, EncodedVertexRequest, ImageDetail, ImageEncodeError, ImagePayloadLookup,
+    ImagePayloadResolver, InMemoryContributionResolver, InMemoryImagePayloadResolver,
+    MAX_INLINE_IMAGE_BYTES, compute_projection_digest, effective_model,
+    encode_function_declaration, encode_tool_outcome, encode_vertex_request,
+    encode_vertex_request_with_options,
 };
 pub use error::{MalformedCorrelationKind, VertexError};
 pub use oms_contracts::ProviderEvent as ProviderStreamEvent;

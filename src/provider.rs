@@ -1,16 +1,20 @@
 //! [`VertexGeminiProvider`] implementing [`oms_sdk::Provider`] (OMS v2 Slot 1)
 //! strictly over the brokered [`oms_sdk::HttpCredentialBroker`] boundary
-//! (RFC-0001 v5 §4.3, §4.4 Slot 1, R9–R11, R19, B4, B5).
+//! (RFC-0001 v5 §4.3, §4.4 Slot 1, R9–R11, R13, R19, B4, B5).
 
-use std::{collections::BTreeMap, fmt, sync::Arc};
+use std::{collections::BTreeMap, fmt, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use oms_contracts::{
-    CredentialScope, HttpBrokerRequest, LogicalCallId, ProjectionConstraints, ProviderEvent,
-    ProviderRequestPlan, ProviderTurnResult, ReplayMode,
+    CredentialScope, HttpBrokerRequest, LogicalCallId, ModelRequestOptions, ProjectionConstraints,
+    ProviderEvent, ProviderRequestPlan, ProviderTurnResult, ReplayMode, ServiceTier, TurnId,
 };
-use oms_provider_support::{ProjectionOutline, ResponseBody, estimate_plan_tokens};
-use oms_sdk::{HttpCredentialBroker, Provider, SdkError};
+use oms_provider_support::{
+    ImagePayloadResolver, PreDeltaAttemptOutcome, PreDeltaRetryError, ProjectionOutline,
+    ResponseBody, RetryPolicy, RetryableHttpOutcome, classify_http_response, estimate_plan_tokens,
+    evaluate_empty_completion_retry, execute_pre_delta_with_retry,
+};
+use oms_sdk::{CancelSignal, HttpCredentialBroker, Provider, SdkError};
 use tokio::sync::mpsc;
 
 use crate::{
@@ -23,9 +27,17 @@ use crate::{
         encode_vertex_request_with_options,
     },
     error::{ERROR_FORMAT, VertexError},
-    parse::{ParseContext, VertexSseParser, parse_vertex_body},
+    parse::{
+        EventSink, ParseContext, PreDeltaEventGate, VertexSseParser, parse_vertex_body_with_sink,
+        send_direct,
+    },
     replay::{InMemoryReplayPayloadStore, ReplayPayloadStore},
 };
+
+struct AttemptCommit {
+    result: ProviderTurnResult,
+    deferred_events: Vec<ProviderEvent>,
+}
 
 /// Google Vertex AI Gemini streaming provider (OMS v2 Slot 1).
 ///
@@ -35,12 +47,15 @@ use crate::{
 ///   places credentials in `?key=...` query strings.
 /// - Delegates `Authorization: Bearer <token>` injection strictly to the host broker with
 ///   explicit [`oms_contracts::RedirectPolicy`] enforcement (default `DenyAll`).
+/// - Pre-delta retries (`R9`, `R13`) preserve `ScopedHttpCredentialBroker` credential bounds and
+///   `RedirectPolicy` on every attempt and strictly halt once any assistant delta is emitted.
 pub struct VertexGeminiProvider {
     config: VertexGeminiConfig,
     http_broker: Arc<dyn HttpCredentialBroker>,
     epoch_provider: Arc<dyn EpochProvider>,
     clock: Arc<dyn Clock>,
     contribution_resolver: Option<Arc<dyn ContributionResolver>>,
+    image_resolver: Option<Arc<dyn ImagePayloadResolver>>,
     replay_store: Arc<dyn ReplayPayloadStore>,
     logical_call_ids: LogicalCallIdAllocator,
 }
@@ -72,6 +87,7 @@ impl VertexGeminiProvider {
             epoch_provider: Arc::new(StaticEpochProvider::default()),
             clock: Arc::new(SystemClock),
             contribution_resolver: None,
+            image_resolver: None,
             replay_store: Arc::new(InMemoryReplayPayloadStore::new()),
             logical_call_ids: LogicalCallIdAllocator::default(),
         })
@@ -95,6 +111,19 @@ impl VertexGeminiProvider {
         self
     }
 
+    /// Supply an optional [`ImagePayloadResolver`] for native Vertex `inlineData` encoding of
+    /// [`oms_contracts::ContentBlock::ImageRef`] blocks.
+    pub fn with_image_resolver(mut self, resolver: Arc<dyn ImagePayloadResolver>) -> Self {
+        self.image_resolver = Some(resolver);
+        self
+    }
+
+    /// Override the bounded pre-delta transient HTTP and empty-completion [`RetryPolicy`].
+    pub fn with_retry_policy(mut self, retry_policy: RetryPolicy) -> Self {
+        self.config.retry_policy = retry_policy;
+        self
+    }
+
     /// Supply an explicit [`ReplayPayloadStore`] for verbatim `thoughtSignature` and correlation blobs.
     pub fn with_replay_store(mut self, store: Arc<dyn ReplayPayloadStore>) -> Self {
         self.replay_store = store;
@@ -112,6 +141,16 @@ impl VertexGeminiProvider {
         &self.config
     }
 
+    /// Return the active bounded pre-delta [`RetryPolicy`].
+    pub const fn retry_policy(&self) -> RetryPolicy {
+        self.config.retry_policy
+    }
+
+    /// Access the configured [`ImagePayloadResolver`], if any.
+    pub fn image_resolver(&self) -> Option<&Arc<dyn ImagePayloadResolver>> {
+        self.image_resolver.as_ref()
+    }
+
     /// Access the provider's [`ReplayPayloadStore`] backing immutable `ReplayAttachment`s.
     pub fn replay_store(&self) -> &Arc<dyn ReplayPayloadStore> {
         &self.replay_store
@@ -126,6 +165,23 @@ impl VertexGeminiProvider {
         &self,
         encoded: &EncodedVertexRequest,
     ) -> Result<HttpBrokerRequest, VertexError> {
+        self.build_http_request_with_options(encoded, &ModelRequestOptions::new())
+    }
+
+    /// Build the brokered [`HttpBrokerRequest`] applying additive [`ModelRequestOptions`]
+    /// (such as [`ServiceTier`] mapped onto `x-vertex-ai-llm-shared-request-type`).
+    ///
+    /// Note on [`oms_contracts::CacheRetention`]: Vertex AI `generateContent` uses caller-owned
+    /// `cachedContent` resource names (via [`VertexGeminiConfig::cached_content`]) plus automatic
+    /// implicit caching, and rejects unknown request fields fail-closed; `CacheRetention` is
+    /// validated without emitting unsupported wire headers or JSON fields.
+    pub fn build_http_request_with_options(
+        &self,
+        encoded: &EncodedVertexRequest,
+        options: &ModelRequestOptions,
+    ) -> Result<HttpBrokerRequest, VertexError> {
+        options.validate()?;
+
         let mut headers = BTreeMap::new();
         headers.insert("content-type".to_owned(), "application/json".to_owned());
         headers.insert(
@@ -142,10 +198,19 @@ impl VertexGeminiProvider {
                 quota_project.trim().to_owned(),
             );
         }
-        if self.config.service_tier == Some(VertexServiceTier::Priority) {
+
+        let shared_request_type = match options.service_tier {
+            ServiceTier::Fast | ServiceTier::UltraFast => Some("priority"),
+            ServiceTier::Slow => Some("flex"),
+            ServiceTier::Default => match self.config.service_tier {
+                Some(VertexServiceTier::Priority) => Some("priority"),
+                Some(VertexServiceTier::Standard) | None => None,
+            },
+        };
+        if let Some(tier_header) = shared_request_type {
             headers.insert(
                 "x-vertex-ai-llm-shared-request-type".to_owned(),
-                "priority".to_owned(),
+                tier_header.to_owned(),
             );
         }
 
@@ -209,65 +274,239 @@ impl VertexGeminiProvider {
         plan: ProviderRequestPlan,
         event_tx: mpsc::Sender<ProviderEvent>,
     ) -> Result<ProviderTurnResult, VertexError> {
-        let mut encode_opts = EncodeOptions::new().with_replay_store(self.replay_store.as_ref());
+        self.stream_turn_typed_with_options(plan, ModelRequestOptions::new(), event_tx)
+            .await
+    }
+
+    /// Execute a streaming provider turn with Wave 0 [`ModelRequestOptions`] and bounded
+    /// pre-delta transient HTTP & empty-completion retries, returning [`VertexError`].
+    pub async fn stream_turn_typed_with_options(
+        &self,
+        plan: ProviderRequestPlan,
+        options: ModelRequestOptions,
+        event_tx: mpsc::Sender<ProviderEvent>,
+    ) -> Result<ProviderTurnResult, VertexError> {
+        options.validate()?;
+
+        let mut encode_opts = EncodeOptions::new()
+            .with_replay_store(self.replay_store.as_ref())
+            .with_request_options(&options);
         if let Some(ref resolver) = self.contribution_resolver {
             encode_opts = encode_opts.with_contribution_resolver(resolver.as_ref());
         }
+        if let Some(ref resolver) = self.image_resolver {
+            encode_opts = encode_opts.with_image_resolver(resolver.as_ref());
+        }
 
         let encoded = encode_vertex_request_with_options(&self.config, &plan, &encode_opts)?;
-        let http_req = self.build_http_request(&encoded)?;
+        let retry_policy = self.config.retry_policy;
+        let cancel = CancelSignal::never();
+        let turn_id = plan.turn_id;
 
-        let response = self
-            .http_broker
-            .execute_http_stream(http_req)
-            .await
-            .map_err(VertexError::Broker)?;
-        let mut body = ResponseBody::new(response);
-        let status = body.status();
+        let committed = execute_pre_delta_with_retry(
+            &retry_policy,
+            &cancel,
+            self.clock.as_ref(),
+            tokio::time::sleep,
+            |_attempt| {
+                let encoded_ref = &encoded;
+                let options_ref = &options;
+                let event_tx_ref = &event_tx;
+                async move {
+                    self.execute_single_attempt(
+                        turn_id,
+                        encoded_ref,
+                        options_ref,
+                        &retry_policy,
+                        event_tx_ref,
+                    )
+                    .await
+                }
+            },
+        )
+        .await
+        .map_err(|retry_err| match retry_err {
+            PreDeltaRetryError::Cancelled => VertexError::Broker(SdkError::Cancelled(
+                "Vertex provider turn cancelled during pre-delta retry".to_owned(),
+            )),
+            PreDeltaRetryError::Attempt(err) => err,
+        })?;
 
+        for buffered in committed.deferred_events {
+            send_direct(&event_tx, buffered).await?;
+        }
+
+        Ok(committed.result)
+    }
+
+    async fn execute_single_attempt(
+        &self,
+        turn_id: TurnId,
+        encoded: &EncodedVertexRequest,
+        options: &ModelRequestOptions,
+        retry_policy: &RetryPolicy,
+        event_tx: &mpsc::Sender<ProviderEvent>,
+    ) -> PreDeltaAttemptOutcome<AttemptCommit, VertexError> {
+        if event_tx.is_closed() {
+            return PreDeltaAttemptOutcome::FatalError(VertexError::StreamReceiverClosed);
+        }
+
+        let http_req = match self.build_http_request_with_options(encoded, options) {
+            Ok(req) => req,
+            Err(err) => return PreDeltaAttemptOutcome::FatalError(err),
+        };
+
+        let response = match self.http_broker.execute_http_stream(http_req).await {
+            Ok(resp) => resp,
+            Err(sdk_err) => return classify_transport_error(sdk_err, false),
+        };
+
+        let status = response.status;
         if !(200..300).contains(&status) {
+            let classification = classify_http_response(
+                status,
+                &response.headers,
+                self.clock.now_unix_ms(),
+                retry_policy,
+            );
+            let body = ResponseBody::new(response);
             let (provider_code, body_excerpt) =
                 ERROR_FORMAT.read_http_error(&body.read_error_body().await);
-            return Err(VertexError::HttpStatus {
+            let err = VertexError::HttpStatus {
                 status,
                 provider_code,
                 body_excerpt,
-            });
+            };
+            return match classification {
+                RetryableHttpOutcome::Retryable { retry_after, .. } => {
+                    PreDeltaAttemptOutcome::RetryableError {
+                        error: err,
+                        emitted_any_delta: false,
+                        retry_after,
+                    }
+                }
+                RetryableHttpOutcome::NonRetryable { .. } | RetryableHttpOutcome::Success => {
+                    PreDeltaAttemptOutcome::FatalError(err)
+                }
+            };
         }
 
+        let mut body = ResponseBody::new(response);
         let parse_ctx = ParseContext {
-            turn_id: plan.turn_id,
-            covered_entries: encoded.covered_entries,
-            base_projection_digest: encoded.next_projection_digest,
-            compatibility_key: encoded.compatibility_key,
+            turn_id,
+            covered_entries: encoded.covered_entries.clone(),
+            base_projection_digest: encoded.next_projection_digest.clone(),
+            compatibility_key: encoded.compatibility_key.clone(),
             now_unix_ms: self.clock.now_unix_ms(),
         };
 
+        let mut sink = EventSink::PreDeltaGated(PreDeltaEventGate::new(event_tx));
         let replay_store = Some(self.replay_store.as_ref());
-        if !body.is_sse().await.map_err(VertexError::Broker)? {
-            let json = body.read_to_end().await.map_err(VertexError::Broker)?;
-            return parse_vertex_body(
-                &json,
-                &parse_ctx,
-                &self.logical_call_ids,
-                replay_store,
-                &event_tx,
-            )
-            .await;
+
+        let is_sse = match body.is_sse().await {
+            Ok(flag) => flag,
+            Err(sdk_err) => return classify_transport_error(sdk_err, false),
+        };
+
+        let parse_result = if is_sse {
+            let mut parser = VertexSseParser::default();
+            let mut stream_err: Option<VertexError> = None;
+            loop {
+                match body.next_chunk().await {
+                    Ok(Some(chunk)) => {
+                        match parser
+                            .push_chunk_with_sink(
+                                &chunk,
+                                &parse_ctx,
+                                &self.logical_call_ids,
+                                &mut sink,
+                            )
+                            .await
+                        {
+                            Ok(true) => break,
+                            Ok(false) => {}
+                            Err(err) => {
+                                stream_err = Some(err);
+                                break;
+                            }
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(sdk_err) => {
+                        let emitted = sink.emitted_any_delta();
+                        return classify_transport_error(sdk_err, emitted);
+                    }
+                }
+            }
+            if let Some(err) = stream_err {
+                Err(err)
+            } else {
+                parser
+                    .finish_with_sink(&parse_ctx, &self.logical_call_ids, replay_store, &mut sink)
+                    .await
+            }
+        } else {
+            match body.read_to_end().await {
+                Ok(json) => {
+                    parse_vertex_body_with_sink(
+                        &json,
+                        &parse_ctx,
+                        &self.logical_call_ids,
+                        replay_store,
+                        &mut sink,
+                    )
+                    .await
+                }
+                Err(sdk_err) => return classify_transport_error(sdk_err, false),
+            }
+        };
+
+        let emitted_any_delta = sink.emitted_any_delta();
+        let result = match parse_result {
+            Ok(res) => res,
+            Err(err) => return PreDeltaAttemptOutcome::FatalError(err),
+        };
+        let deferred_events = sink.into_deferred();
+
+        if evaluate_empty_completion_retry(
+            &result,
+            emitted_any_delta,
+            0,
+            Duration::ZERO,
+            retry_policy,
+            0.0,
+        )
+        .should_retry()
+        {
+            return PreDeltaAttemptOutcome::EmptyCompletion {
+                result: AttemptCommit {
+                    result,
+                    deferred_events,
+                },
+                emitted_any_delta,
+            };
         }
 
-        let mut parser = VertexSseParser::default();
-        while let Some(chunk) = body.next_chunk().await.map_err(VertexError::Broker)? {
-            if parser
-                .push_chunk(&chunk, &parse_ctx, &self.logical_call_ids, &event_tx)
-                .await?
-            {
-                break;
+        PreDeltaAttemptOutcome::Completed(AttemptCommit {
+            result,
+            deferred_events,
+        })
+    }
+}
+
+fn classify_transport_error(
+    sdk_err: SdkError,
+    emitted_any_delta: bool,
+) -> PreDeltaAttemptOutcome<AttemptCommit, VertexError> {
+    match &sdk_err {
+        SdkError::TimedOut(_) | SdkError::ConnectionLost(_) => {
+            PreDeltaAttemptOutcome::RetryableError {
+                error: VertexError::Broker(sdk_err),
+                emitted_any_delta,
+                retry_after: None,
             }
         }
-        parser
-            .finish(&parse_ctx, &self.logical_call_ids, replay_store, &event_tx)
-            .await
+        _ => PreDeltaAttemptOutcome::FatalError(VertexError::Broker(sdk_err)),
     }
 }
 
@@ -290,6 +529,17 @@ impl Provider for VertexGeminiProvider {
         event_tx: mpsc::Sender<ProviderEvent>,
     ) -> Result<ProviderTurnResult, SdkError> {
         self.stream_turn_typed(plan, event_tx)
+            .await
+            .map_err(SdkError::from)
+    }
+
+    async fn stream_turn_with_options(
+        &self,
+        plan: ProviderRequestPlan,
+        options: ModelRequestOptions,
+        event_tx: mpsc::Sender<ProviderEvent>,
+    ) -> Result<ProviderTurnResult, SdkError> {
+        self.stream_turn_typed_with_options(plan, options, event_tx)
             .await
             .map_err(SdkError::from)
     }

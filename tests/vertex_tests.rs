@@ -25,10 +25,11 @@ use oms_provider_support::MAX_SSE_BODY_BYTES;
 use oms_provider_vertex::{
     EncodeOptions, FixedClock, GOOGLE_VERTEX_API_FAMILY, InMemoryContributionResolver,
     InMemoryReplayPayloadStore, LogicalCallIdAllocator, MalformedCorrelationKind, PROVIDER_ID,
-    PROVIDER_MODULE_ID, ParseContext, ReplayPayloadStore, VertexError, VertexGeminiConfig,
-    VertexGeminiProvider, VertexLocation, VertexSafetySetting, VertexServiceTier,
-    VertexThinkingConfig, VertexThinkingLevel, encode_vertex_request_with_options, is_sse_response,
-    parse_vertex_chunks, resolve_vertex_endpoint,
+    PROVIDER_MODULE_ID, ParseContext, ReplayPayloadStore, RetryPolicy, VertexError,
+    VertexGeminiConfig, VertexGeminiProvider, VertexLocation, VertexSafetySetting,
+    VertexServiceTier, VertexThinkingConfig, VertexThinkingLevel,
+    encode_vertex_request_with_options, is_sse_response, parse_vertex_chunks,
+    resolve_vertex_endpoint,
 };
 use oms_sdk::{HttpBrokerStreamResponse, HttpCredentialBroker, Provider, SdkError};
 use oms_security_runtime::{
@@ -1613,7 +1614,8 @@ fn streaming_provider(
     };
     let provider = VertexGeminiProvider::new(stream_config(), Arc::new(broker))
         .unwrap()
-        .with_clock(Arc::new(FixedClock::new(1_700_000_000_000)));
+        .with_clock(Arc::new(FixedClock::new(1_700_000_000_000)))
+        .with_retry_policy(RetryPolicy::no_retry());
     (provider, sender)
 }
 

@@ -2,10 +2,11 @@
 //! (RFC-0001 v5 §4.4 Slot 1, R9–R11, B4).
 //!
 //! Guarantees:
-//! - Encodes `systemInstruction`, `contents` (`user` / `model` roles),
-//!   `tools: [{ functionDeclarations }]`, `generationConfig` (`maxOutputTokens`,
-//!   `thinkingConfig` with `thinkingBudget` / `thinkingLevel` + `includeThoughts`),
-//!   `safetySettings`, `labels`, and `cachedContent`.
+//! - Encodes `systemInstruction`, `contents` (`user` / `model` roles), native multimodal
+//!   `inlineData` image parts resolved via [`ImagePayloadResolver`],
+//!   `tools: [{ functionDeclarations }]`, `generationConfig` (`temperature`, `topP`, `topK`,
+//!   `maxOutputTokens`, `stopSequences`, and `thinkingConfig` with `thinkingBudget` /
+//!   `thinkingLevel` + `includeThoughts`), `safetySettings`, `labels`, and `cachedContent`.
 //! - Preserves verbatim `thoughtSignature` values from compatible `ReplayMode::SignedBlock`
 //!   attachments on `thought`, `text`, and `functionCall` parts without moving, reformatting,
 //!   or downgrading them; cleanly strips foreign or compatibility-mismatched attachments.
@@ -13,12 +14,18 @@
 //!   `functionResponse` parts ordered strictly in canonical `functionCall` order (supporting
 //!   both explicit `functionCall.id` and positional id-less Gemini correlation!).
 
+mod request_parts;
+
 use std::collections::{HashMap, HashSet};
 
 use oms_contracts::{
     CanonicalMessage, ContentBlock, ContentDigest, ExecutionOwner, LogicalCallId, MessageRole,
-    ProviderCallId, ProviderRequestPlan, ReplayCompatibilityKey, ReplayMode, ToolCallSpec,
-    ToolDescriptor, ToolOutcome, ToolResultBlock, TurnId,
+    ModelRequestOptions, ProviderCallId, ProviderRequestPlan, ReplayCompatibilityKey, ReplayMode,
+    ToolCallSpec, ToolDescriptor, ToolOutcome, ToolResultBlock, TurnId,
+};
+pub use oms_provider_support::{
+    ALLOWED_IMAGE_MIME_TYPES, AllowedImageMime, EncodedImageBlock, ImageDetail, ImageEncodeError,
+    ImagePayloadLookup, ImagePayloadResolver, InMemoryImagePayloadResolver, MAX_INLINE_IMAGE_BYTES,
 };
 use oms_provider_support::{
     plain_text, projection_digest, resolve_request_contributions, scrub_error_label,
@@ -27,6 +34,9 @@ use oms_provider_support::{
 pub use oms_sdk::{ContributionResolver, InMemoryContributionResolver};
 use serde_json::{Map, Value, json};
 
+use self::request_parts::{
+    build_generation_config, encode_image_ref_part, encode_tool_outcome_with_images,
+};
 use crate::{
     config::{PROVIDER_MODULE_ID, VertexGeminiConfig, resolve_vertex_endpoint},
     error::{MalformedCorrelationKind, VertexError},
@@ -37,11 +47,14 @@ use crate::{
     },
 };
 
-/// Options controlling Vertex request encoding (contribution lookup & verbatim replay store).
+/// Options controlling Vertex request encoding (contribution lookup, verbatim replay store,
+/// multimodal image payload resolution, and Wave 0 [`ModelRequestOptions`]).
 #[derive(Default)]
 pub struct EncodeOptions<'a> {
     pub contribution_resolver: Option<&'a dyn ContributionResolver>,
     pub replay_store: Option<&'a dyn ReplayPayloadStore>,
+    pub image_resolver: Option<&'a dyn ImagePayloadResolver>,
+    pub request_options: Option<&'a ModelRequestOptions>,
 }
 
 impl<'a> EncodeOptions<'a> {
@@ -49,6 +62,8 @@ impl<'a> EncodeOptions<'a> {
         Self {
             contribution_resolver: None,
             replay_store: None,
+            image_resolver: None,
+            request_options: None,
         }
     }
 
@@ -62,6 +77,16 @@ impl<'a> EncodeOptions<'a> {
 
     pub const fn with_replay_store(mut self, store: &'a dyn ReplayPayloadStore) -> Self {
         self.replay_store = Some(store);
+        self
+    }
+
+    pub const fn with_image_resolver(mut self, resolver: &'a dyn ImagePayloadResolver) -> Self {
+        self.image_resolver = Some(resolver);
+        self
+    }
+
+    pub const fn with_request_options(mut self, request_options: &'a ModelRequestOptions) -> Self {
+        self.request_options = Some(request_options);
         self
     }
 }
@@ -273,6 +298,9 @@ pub fn encode_vertex_request_with_options(
     options: &EncodeOptions<'_>,
 ) -> Result<EncodedVertexRequest, VertexError> {
     config.validate()?;
+    if let Some(request_options) = options.request_options {
+        request_options.validate()?;
+    }
 
     let model = effective_model(config, plan);
     let endpoint_url = resolve_vertex_endpoint(config, Some(model))?.to_string();
@@ -372,9 +400,11 @@ pub fn encode_vertex_request_with_options(
                             blob_ref,
                             media_type,
                         } => {
-                            parts.push(json!({
-                                "text": format!("[image_ref: {media_type} {blob_ref}]"),
-                            }));
+                            parts.push(encode_image_ref_part(
+                                blob_ref,
+                                media_type,
+                                options.image_resolver,
+                            )?);
                         }
                         ContentBlock::ArtifactRef {
                             blob_ref,
@@ -404,6 +434,7 @@ pub fn encode_vertex_request_with_options(
                         &call_meta_by_logical,
                         &resolved_replay.correlations_by_logical,
                         &expected_call_order,
+                        options.image_resolver,
                     )?;
                     resp_parts.extend(parts);
                     contents.push(json!({
@@ -459,6 +490,7 @@ pub fn encode_vertex_request_with_options(
                     &call_meta_by_logical,
                     &resolved_replay.correlations_by_logical,
                     &expected_call_order,
+                    options.image_resolver,
                 )?;
                 if !resp_parts.is_empty() {
                     contents.push(json!({
@@ -493,7 +525,7 @@ pub fn encode_vertex_request_with_options(
         );
     }
 
-    if let Some(gen_cfg) = build_generation_config(config) {
+    if let Some(gen_cfg) = build_generation_config(config, options.request_options) {
         body.insert("generationConfig".to_owned(), gen_cfg);
     }
 
@@ -676,35 +708,6 @@ fn encode_function_call_part(spec: &ToolCallSpec) -> Result<Value, VertexError> 
     Ok(json!({ "functionCall": fc }))
 }
 
-fn build_generation_config(config: &VertexGeminiConfig) -> Option<Value> {
-    let mut cfg = Map::new();
-    if let Some(max_tokens) = config.max_output_tokens {
-        cfg.insert("maxOutputTokens".to_owned(), json!(max_tokens));
-    }
-    if let Some(ref thinking) = config.thinking {
-        let mut tc = Map::new();
-        tc.insert(
-            "includeThoughts".to_owned(),
-            Value::Bool(thinking.include_thoughts),
-        );
-        if let Some(budget) = thinking.thinking_budget {
-            tc.insert("thinkingBudget".to_owned(), json!(budget));
-        }
-        if let Some(level) = thinking.thinking_level {
-            tc.insert(
-                "thinkingLevel".to_owned(),
-                Value::String(level.as_wire_str().to_owned()),
-            );
-        }
-        cfg.insert("thinkingConfig".to_owned(), Value::Object(tc));
-    }
-    if cfg.is_empty() {
-        None
-    } else {
-        Some(Value::Object(cfg))
-    }
-}
-
 fn resolve_replay_attachments(
     plan: &ProviderRequestPlan,
     compat_key: &ReplayCompatibilityKey,
@@ -827,6 +830,7 @@ fn encode_ordered_function_responses(
     call_meta_by_logical: &HashMap<LogicalCallId, (String, Option<ProviderCallId>)>,
     correlations_by_logical: &HashMap<LogicalCallId, VertexCallCorrelation>,
     expected_call_order: &[(LogicalCallId, Option<ProviderCallId>, String)],
+    image_resolver: Option<&dyn ImagePayloadResolver>,
 ) -> Result<Vec<Value>, VertexError> {
     let mut resolved: Vec<(usize, usize, &ToolResultBlock, String, Option<String>)> =
         Vec::with_capacity(results.len());
@@ -881,19 +885,24 @@ fn encode_ordered_function_responses(
 
     let mut emitted_logical: HashSet<LogicalCallId> = HashSet::new();
     let mut parts: Vec<Value> = Vec::with_capacity(resolved.len());
+    let mut trailing_image_parts: Vec<Value> = Vec::new();
 
     for (_pos, _orig_idx, result, tool_name, native_id) in resolved {
         if !emitted_logical.insert(result.logical_call_id) {
             continue;
         }
+        let (response_obj, inline_images) =
+            encode_tool_outcome_with_images(&result.outcome, image_resolver)?;
         let mut fr = Map::new();
         fr.insert("name".to_owned(), Value::String(tool_name));
-        fr.insert("response".to_owned(), encode_tool_outcome(&result.outcome));
+        fr.insert("response".to_owned(), response_obj);
         if let Some(id) = native_id {
             fr.insert("id".to_owned(), Value::String(id));
         }
         parts.push(json!({ "functionResponse": Value::Object(fr) }));
+        trailing_image_parts.extend(inline_images);
     }
 
+    parts.extend(trailing_image_parts);
     Ok(parts)
 }
