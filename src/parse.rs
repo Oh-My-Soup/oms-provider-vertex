@@ -3,7 +3,7 @@
 //! `usageMetadata` extraction, and RFC-0001 B4 explicit/positional function-call correlation.
 
 mod event_gate;
-mod metadata;
+mod finish;
 
 use std::collections::HashMap;
 
@@ -19,9 +19,9 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 pub(crate) use self::event_gate::{EventSink, PreDeltaEventGate, send_direct};
-use self::metadata::{
-    determine_finish_reason, is_malformed_finish_reason, is_safety_or_refusal_finish_reason,
-    parse_usage_metadata,
+use self::finish::{
+    aborted_finish_reason, determine_finish_reason, is_malformed_finish_reason,
+    is_safety_or_refusal_finish_reason, parse_usage_metadata,
 };
 use crate::{
     config::{LogicalCallIdAllocator, PROVIDER_MODULE_ID},
@@ -29,7 +29,7 @@ use crate::{
     replay::{
         ReplayPayloadStore, VertexCallCorrelation, VertexCorrelationPayload,
         VertexSignedBlocksPayload, VertexSignedPartKind, VertexSignedPartRecord,
-        store_verified_payload,
+        VertexSignedSegment, store_verified_payload,
     },
 };
 
@@ -50,14 +50,18 @@ enum ExplicitIdField {
 }
 
 #[derive(Debug, Clone)]
+struct TextPiece {
+    text: String,
+    thought_signature: Option<String>,
+}
+
+#[derive(Debug, Clone)]
 enum PartState {
     Thought {
-        text: String,
-        thought_signature: Option<String>,
+        pieces: Vec<TextPiece>,
     },
     Text {
-        text: String,
-        thought_signature: Option<String>,
+        pieces: Vec<TextPiece>,
     },
     FunctionCall {
         logical_call_id: LogicalCallId,
@@ -67,6 +71,48 @@ enum PartState {
         arguments_json: Value,
         thought_signature: Option<String>,
     },
+}
+
+fn push_text_piece(pieces: &mut Vec<TextPiece>, piece: &str, thought_sig: Option<String>) {
+    if piece.is_empty() && thought_sig.is_none() {
+        return;
+    }
+    if thought_sig.is_none() {
+        if let Some(last) = pieces
+            .last_mut()
+            .filter(|last| last.thought_signature.is_none())
+        {
+            last.text.push_str(piece);
+            return;
+        }
+    }
+    pieces.push(TextPiece {
+        text: piece.to_owned(),
+        thought_signature: thought_sig,
+    });
+}
+
+fn join_pieces(pieces: &[TextPiece]) -> String {
+    let total_len: usize = pieces.iter().map(|piece| piece.text.len()).sum();
+    let mut joined = String::with_capacity(total_len);
+    for piece in pieces {
+        joined.push_str(&piece.text);
+    }
+    joined
+}
+
+fn pieces_to_segments(pieces: &[TextPiece]) -> Vec<VertexSignedSegment> {
+    if pieces.len() <= 1 {
+        Vec::new()
+    } else {
+        pieces
+            .iter()
+            .map(|piece| VertexSignedSegment {
+                text: piece.text.clone(),
+                thought_signature: piece.thought_signature.clone(),
+            })
+            .collect()
+    }
 }
 
 #[derive(Debug, Default)]
@@ -442,30 +488,21 @@ async fn ingest_part(
             .await?;
         }
 
-        let can_coalesce = allow_coalesce
-            && matches!(
-                acc.parts.last(),
-                Some(PartState::Thought {
-                    thought_signature: existing_sig,
-                    ..
-                }) if existing_sig.is_none() || existing_sig == &thought_sig
-            );
-
-        if can_coalesce {
-            if let Some(PartState::Thought {
-                text,
-                thought_signature,
-            }) = acc.parts.last_mut()
-            {
-                text.push_str(piece);
-                if let Some(sig) = thought_sig {
-                    *thought_signature = Some(sig);
-                }
+        // Keep consecutive streamed thought chunks inside one logical Reasoning block while
+        // preserving exact per-piece signature boundaries for replay (only coalescing adjacent
+        // unsigned chunks so signed and unsigned pieces are never merged together).
+        if allow_coalesce {
+            if let Some(PartState::Thought { pieces }) = acc.parts.last_mut() {
+                push_text_piece(pieces, piece, thought_sig);
+                return Ok(());
             }
-        } else {
+        }
+        if !piece.is_empty() || thought_sig.is_some() {
             acc.parts.push(PartState::Thought {
-                text: piece.to_owned(),
-                thought_signature: thought_sig,
+                pieces: vec![TextPiece {
+                    text: piece.to_owned(),
+                    thought_signature: thought_sig,
+                }],
             });
         }
         return Ok(());
@@ -479,29 +516,18 @@ async fn ingest_part(
             .await?;
         }
 
-        let can_coalesce = allow_coalesce
-            && matches!(
-                acc.parts.last(),
-                Some(PartState::Text {
-                    thought_signature: existing_sig,
-                    ..
-                }) if existing_sig.is_none() || existing_sig == &thought_sig
-            );
-        if can_coalesce {
-            if let Some(PartState::Text {
-                text,
-                thought_signature,
-            }) = acc.parts.last_mut()
-            {
-                text.push_str(piece);
-                if let Some(sig) = thought_sig {
-                    *thought_signature = Some(sig);
-                }
+        if allow_coalesce {
+            if let Some(PartState::Text { pieces }) = acc.parts.last_mut() {
+                push_text_piece(pieces, piece, thought_sig);
+                return Ok(());
             }
-        } else if !piece.is_empty() || thought_sig.is_some() {
+        }
+        if !piece.is_empty() || thought_sig.is_some() {
             acc.parts.push(PartState::Text {
-                text: piece.to_owned(),
-                thought_signature: thought_sig,
+                pieces: vec![TextPiece {
+                    text: piece.to_owned(),
+                    thought_signature: thought_sig,
+                }],
             });
         }
     }
@@ -584,6 +610,49 @@ async fn finalize_turn(
         }
     }
 
+    // A reply that was broken off (e.g. `OTHER`, `LANGUAGE`, `TOO_MANY_TOOL_CALLS`)
+    // keeps arrived text and unsigned reasoning, but never proposes or executes tool calls
+    // or produces replay attachments.
+    if let Some(finish_reason) = aborted_finish_reason(acc.finish_reason.as_deref()) {
+        let mut assistant_content: Vec<ContentBlock> = Vec::new();
+        for part in acc.parts {
+            match part {
+                PartState::Text { pieces } => {
+                    let text = join_pieces(&pieces);
+                    if !text.is_empty() {
+                        assistant_content.push(ContentBlock::Text { text });
+                    }
+                }
+                PartState::Thought { pieces } => {
+                    let text = join_pieces(&pieces);
+                    if !text.is_empty() {
+                        assistant_content.push(ContentBlock::Reasoning {
+                            text,
+                            signature: None,
+                        });
+                    }
+                }
+                PartState::FunctionCall { .. } => {}
+            }
+        }
+
+        if has_usage {
+            sink.emit(ProviderEvent::UsageUpdate(usage)).await?;
+        }
+
+        let result = ProviderTurnResult {
+            response_id: acc.response_id,
+            assistant_content,
+            tool_calls: Vec::new(),
+            finish_reason,
+            usage,
+            replay_attachments: Vec::new(),
+            continuation: None,
+        };
+        sink.emit(ProviderEvent::Completed(result.clone())).await?;
+        return Ok(result);
+    }
+
     // RFC-0001 B4: Validate all `functionCall` parts BEFORE emitting ToolCallProposed / Completed.
     validate_function_call_batch(&acc.parts)?;
 
@@ -595,54 +664,57 @@ async fn finalize_turn(
 
     let mut part_index = 0usize;
     for part in acc.parts {
-        let is_sent_back = match &part {
-            PartState::Thought {
-                thought_signature, ..
-            } => thought_signature.is_some(),
-            PartState::Text { .. } | PartState::FunctionCall { .. } => true,
-        };
-        match part {
-            PartState::Thought {
-                text,
-                thought_signature,
-            } => {
-                if let Some(ref sig) = thought_signature {
+        let is_sent_back = match part {
+            PartState::Thought { pieces } => {
+                let text = join_pieces(&pieces);
+                let first_sig = pieces
+                    .iter()
+                    .find_map(|piece| piece.thought_signature.clone());
+                let has_sig = first_sig.is_some();
+                if let Some(ref sig) = first_sig {
                     signed_parts.push(VertexSignedPartRecord {
                         part_index,
                         kind: VertexSignedPartKind::Thought,
                         thought_signature: sig.clone(),
                         text: Some(text.clone()),
+                        segments: pieces_to_segments(&pieces),
                         tool_name: None,
                         provider_call_id: None,
                         logical_call_id: None,
                     });
                 }
-                if !text.is_empty() || thought_signature.is_some() {
+                if !text.is_empty() || has_sig {
                     assistant_content.push(ContentBlock::Reasoning {
                         text,
-                        signature: thought_signature,
+                        signature: first_sig,
                     });
                 }
+                has_sig
             }
 
-            PartState::Text {
-                text,
-                thought_signature,
-            } => {
-                if let Some(ref sig) = thought_signature {
+            PartState::Text { pieces } => {
+                let text = join_pieces(&pieces);
+                let first_sig = pieces
+                    .iter()
+                    .find_map(|piece| piece.thought_signature.clone());
+                let has_sig = first_sig.is_some();
+                if let Some(ref sig) = first_sig {
                     signed_parts.push(VertexSignedPartRecord {
                         part_index,
                         kind: VertexSignedPartKind::Text,
                         thought_signature: sig.clone(),
                         text: Some(text.clone()),
+                        segments: pieces_to_segments(&pieces),
                         tool_name: None,
                         provider_call_id: None,
                         logical_call_id: None,
                     });
                 }
-                if !text.is_empty() {
+                let non_empty = !text.is_empty();
+                if non_empty {
                     assistant_content.push(ContentBlock::Text { text });
                 }
+                non_empty || has_sig
             }
 
             PartState::FunctionCall {
@@ -674,6 +746,7 @@ async fn finalize_turn(
                         kind: VertexSignedPartKind::FunctionCall,
                         thought_signature: sig,
                         text: None,
+                        segments: Vec::new(),
                         tool_name: Some(raw_name.clone()),
                         provider_call_id: provider_call_id
                             .as_ref()
@@ -701,8 +774,9 @@ async fn finalize_turn(
                 has_host_tool_calls = true;
                 assistant_content.push(ContentBlock::ToolCall(spec.clone()));
                 tool_calls.push(spec);
+                true
             }
-        }
+        };
         part_index += usize::from(is_sent_back);
     }
 
