@@ -33,7 +33,7 @@ use crate::{
     replay::{
         ReplayPayloadStore, VertexCallCorrelation, VertexCorrelationPayload,
         VertexSignedBlocksPayload, VertexSignedPartKind, VertexSignedPartRecord,
-        load_verified_payload,
+        VertexSignedSegment, load_verified_payload,
     },
 };
 
@@ -555,8 +555,9 @@ fn user_text(text: &str) -> Value {
 
 /// Parts of a model turn in the order in which the model wrote them.
 ///
-/// The position in a signed record counts the parts that are sent back: all signed parts, and
-/// text and calls without a signature. The other parts come from the history.
+/// The position in a signed record counts the logical items that are sent back: all signed items,
+/// and text and calls without a signature. Segmented records expand back into their verbatim wire
+/// pieces while advancing the logical index by one.
 fn encode_model_parts(
     msg: &CanonicalMessage,
     signed_records: &[VertexSignedPartRecord],
@@ -566,6 +567,7 @@ fn encode_model_parts(
     let mut signed = signed.into_iter().peekable();
 
     let mut parts: Vec<Value> = Vec::new();
+    let mut logical_index = 0usize;
     for block in &msg.content {
         let mut part = match block {
             ContentBlock::Text { text } if !text.is_empty() => json!({ "text": text }),
@@ -593,27 +595,34 @@ fn encode_model_parts(
         };
 
         while let Some(record) =
-            signed.next_if(|record| record.part_index <= parts.len() && is_whole_part(record))
+            signed.next_if(|record| record.part_index <= logical_index && is_whole_part(record))
         {
-            parts.push(signed_part(record));
+            push_signed_parts(&mut parts, record);
+            logical_index += 1;
         }
-        if let Some(record) = signed.next_if(|record| record.part_index == parts.len()) {
-            if signs_block(record, block) {
+
+        // A record at this position is used up even when its signature is not for this block.
+        let matched = signed
+            .next_if(|record| record.part_index == logical_index)
+            .filter(|record| signs_block(record, block));
+        match matched {
+            Some(record) if !record.segments.is_empty() => push_signed_parts(&mut parts, record),
+            Some(record) => {
                 if let Some(fields) = part.as_object_mut() {
                     fields.insert(
                         "thoughtSignature".to_owned(),
                         Value::String(record.thought_signature.clone()),
                     );
                 }
+                parts.push(part);
             }
+            None => parts.push(part),
         }
-        parts.push(part);
+        logical_index += 1;
     }
-    parts.extend(
-        signed
-            .filter(|record| is_whole_part(record))
-            .map(signed_part),
-    );
+    for record in signed.filter(|record| is_whole_part(record)) {
+        push_signed_parts(&mut parts, record);
+    }
     Ok(parts)
 }
 
@@ -621,26 +630,73 @@ fn encode_model_parts(
 fn is_whole_part(record: &VertexSignedPartRecord) -> bool {
     match record.kind {
         VertexSignedPartKind::Thought => true,
-        VertexSignedPartKind::Text => record.text.as_deref().is_none_or(str::is_empty),
+        VertexSignedPartKind::Text => {
+            if record.segments.is_empty() {
+                record.text.as_deref().is_none_or(str::is_empty)
+            } else {
+                record
+                    .segments
+                    .iter()
+                    .all(|segment| segment.text.is_empty())
+            }
+        }
         VertexSignedPartKind::FunctionCall => false,
     }
 }
 
-fn signed_part(record: &VertexSignedPartRecord) -> Value {
-    let text = record.text.as_deref().unwrap_or_default();
-    let signature = &record.thought_signature;
-    if record.kind == VertexSignedPartKind::Thought {
-        json!({ "thought": true, "text": text, "thoughtSignature": signature })
+fn push_signed_parts(parts: &mut Vec<Value>, record: &VertexSignedPartRecord) {
+    if record.segments.is_empty() {
+        let text = record.text.as_deref().unwrap_or_default();
+        parts.push(wire_part(
+            record.kind,
+            text,
+            Some(&record.thought_signature),
+        ));
     } else {
-        json!({ "text": text, "thoughtSignature": signature })
+        for segment in &record.segments {
+            parts.push(wire_part(
+                record.kind,
+                &segment.text,
+                segment.thought_signature.as_deref(),
+            ));
+        }
     }
 }
 
-/// Whether the signature in `record` was made for `block`.
+fn wire_part(kind: VertexSignedPartKind, text: &str, signature: Option<&str>) -> Value {
+    let mut part = Map::new();
+    if kind == VertexSignedPartKind::Thought {
+        part.insert("thought".to_owned(), Value::Bool(true));
+    }
+    part.insert("text".to_owned(), Value::String(text.to_owned()));
+    if let Some(sig) = signature {
+        part.insert("thoughtSignature".to_owned(), Value::String(sig.to_owned()));
+    }
+    Value::Object(part)
+}
+
+fn segments_match_text(segments: &[VertexSignedSegment], expected: &str) -> bool {
+    let mut rest = expected;
+    for segment in segments {
+        let Some(next) = rest.strip_prefix(segment.text.as_str()) else {
+            return false;
+        };
+        rest = next;
+    }
+    rest.is_empty()
+}
+
+/// Whether the signature record was made for `block`.
 fn signs_block(record: &VertexSignedPartRecord, block: &ContentBlock) -> bool {
     match block {
         ContentBlock::Text { text } => {
-            record.kind == VertexSignedPartKind::Text && record.text.as_deref() == Some(text)
+            record.kind == VertexSignedPartKind::Text
+                && if record.segments.is_empty() {
+                    record.text.as_deref() == Some(text)
+                } else {
+                    record.text.as_deref().is_none_or(|full| full == text)
+                        && segments_match_text(&record.segments, text)
+                }
         }
         ContentBlock::ToolCall(_) => record.kind == VertexSignedPartKind::FunctionCall,
         _ => false,
