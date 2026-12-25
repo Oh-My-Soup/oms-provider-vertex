@@ -540,7 +540,8 @@ async fn service_account_json_signs_verifiable_rs_jwt_and_exchanges_bearer_token
     let scoped_broker = Arc::new(
         ScopedHttpCredentialBroker::new(LiveEpochFence::initial())
             .unwrap()
-            .with_redactor(shared_redactor),
+            .with_redactor(shared_redactor)
+            .unwrap(),
     );
     let auth_broker = Arc::new(VertexAuthBroker::new(
         chain.clone(),

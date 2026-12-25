@@ -10,7 +10,8 @@ use oms_contracts::{
 };
 
 use crate::config::{
-    VertexGeminiConfig, VertexServiceTier, VertexThinkingConfig, VertexThinkingLevel,
+    VertexGeminiConfig, VertexLocation, VertexServiceTier, VertexThinkingConfig,
+    VertexThinkingLevel,
 };
 
 /// Gemini 2.5 `thinkingBudget` token count disabling thinking (`0`).
@@ -260,24 +261,48 @@ pub fn resolve_vertex_thinking_config(
     None
 }
 
+const fn effective_vertex_service_tier(
+    options_tier: ServiceTier,
+    config_tier: Option<VertexServiceTier>,
+) -> Option<VertexServiceTier> {
+    match options_tier {
+        ServiceTier::Fast | ServiceTier::UltraFast => Some(VertexServiceTier::Priority),
+        ServiceTier::Slow => Some(VertexServiceTier::Flex),
+        ServiceTier::Default => config_tier,
+    }
+}
+
 /// Map per-request [`ServiceTier`] and fallback [`VertexServiceTier`] onto Vertex AI's
 /// `x-vertex-ai-llm-shared-request-type` HTTP header value.
 ///
 /// - [`ServiceTier::Fast`] / [`ServiceTier::UltraFast`] -> `Some("priority")`
 /// - [`ServiceTier::Slow`] -> `Some("flex")`
 /// - [`ServiceTier::Default`] -> honors `config_tier` (`Priority` -> `Some("priority")`,
-///   `Standard` / `None` -> `None`)
+///   `Flex` -> `Some("flex")`, `Standard` / `None` -> `None`)
 pub const fn map_vertex_service_tier_header(
     options_tier: ServiceTier,
     config_tier: Option<VertexServiceTier>,
 ) -> Option<&'static str> {
-    match options_tier {
-        ServiceTier::Fast | ServiceTier::UltraFast => Some("priority"),
-        ServiceTier::Slow => Some("flex"),
-        ServiceTier::Default => match config_tier {
-            Some(VertexServiceTier::Priority) => Some("priority"),
-            Some(VertexServiceTier::Standard) | None => None,
-        },
+    match effective_vertex_service_tier(options_tier, config_tier) {
+        Some(tier) => tier.as_wire_str(),
+        None => None,
+    }
+}
+
+/// Map per-request [`ServiceTier`] and fallback [`VertexServiceTier`] onto Vertex AI's
+/// `x-vertex-ai-llm-shared-request-type` HTTP header value for `location`.
+///
+/// Vertex Flex pay-as-you-go (`"flex"`) is only supported on [`VertexLocation::Global`], so
+/// `"flex"` is omitted on regional endpoints.
+pub const fn map_vertex_service_tier_header_for_location(
+    options_tier: ServiceTier,
+    config_tier: Option<VertexServiceTier>,
+    location: &VertexLocation,
+) -> Option<&'static str> {
+    match effective_vertex_service_tier(options_tier, config_tier) {
+        Some(VertexServiceTier::Flex) if !matches!(location, VertexLocation::Global) => None,
+        Some(tier) => tier.as_wire_str(),
+        None => None,
     }
 }
 

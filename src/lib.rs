@@ -23,19 +23,22 @@
 //!   `PROHIBITED_CONTENT`, `MALFORMED_FUNCTION_CALL`, and `promptFeedback.blockReason` into
 //!   `ProviderEvent::RefusalDiagnostic` rather than canonical replay.
 //! - **Bounded Pre-Delta Transient HTTP & Empty-Completion Retry (`R9`, `R13`)**: Wraps pre-delta
-//!   HTTP dispatch in [`oms_provider_support::retry::execute_pre_delta_with_retry`] with a
-//!   configurable [`RetryPolicy`] (honoring `408`/`424`/`429`/`500`/`502`/`503`/`504`/`529` and
-//!   `Retry-After` headers plus benign empty-completion retries via
-//!   [`oms_provider_support::retry::evaluate_empty_completion_retry`]), strictly forbidding retries
+//!   HTTP dispatch in [`oms_provider_support::retry::run_pre_delta_turn`] with a
+//!   configurable [`RetryPolicy`] (honoring `408`/`424`/`429`/`500`/`502`/`503`/`504`/`529`,
+//!   `Retry-After`, and `google.rpc.RetryInfo` delays plus benign empty-completion retries via
+//!   [`oms_provider_support::retry::is_benign_empty_completion`]), strictly forbidding retries
 //!   once any assistant output delta has crossed downstream while preserving
 //!   `ScopedHttpCredentialBroker` and `RedirectPolicy::DenyAll` (`R19`).
 //! - **Native Multimodal `ImageRef` Wire Encoding**: Resolves [`oms_contracts::ContentBlock::ImageRef`]
 //!   via [`ImagePayloadResolver`] into Vertex Gemini `{"inlineData": {"mimeType": ..., "data": ...}}`
-//!   parts with fail-closed MIME allowlist, size-cap, and SHA-256 verification.
-//! - **[`oms_contracts::ModelRequestOptions`] Support**: Implements
+//!   parts within a 20 MiB per-request byte budget (newest first), degrading unavailable, oversized,
+//!   `image/gif`, or unconfigured-resolver references cleanly to `[image_ref: ...]` placeholder text
+//!   while keeping MIME/empty/non-content-addressed/digest checks fail-closed.
+//! - **Per-Request [`oms_contracts::ModelRequestOptions`] Support**: Implements
 //!   [`oms_sdk::Provider::stream_turn_with_options`] mapping [`oms_contracts::SamplingParams`] into
-//!   `generationConfig` (`temperature`, `topP`, `topK`, `maxOutputTokens`, `stopSequences`) and
-//!   [`oms_contracts::ServiceTier`] onto `x-vertex-ai-llm-shared-request-type`.
+//!   `generationConfig` (`temperature`, `topP`, `topK`, `maxOutputTokens`, `stopSequences` up to 5)
+//!   and [`oms_contracts::ServiceTier`] onto `x-vertex-ai-llm-shared-request-type` (`flex` on
+//!   `VertexLocation::Global` only).
 //! - **Zero-SDK Native GCP Auth Chain (`auth.rs`)**: Resolves GCP `OAuth2`
 //!   bearer tokens across a 5-tier precedence chain (`GOOGLE_OAUTH_ACCESS_TOKEN`,
 //!   `GOOGLE_APPLICATION_CREDENTIALS` pure-Rust RS256 JWT exchange with `rsa`/`pkcs8`/`sha2`,
@@ -56,6 +59,7 @@ pub mod auth;
 pub mod config;
 pub mod encode;
 pub mod error;
+pub mod model_rules;
 pub mod parse;
 pub mod provider;
 pub mod replay;
@@ -88,11 +92,15 @@ pub use encode::{
     ALLOWED_IMAGE_MIME_TYPES, AllowedImageMime, ContributionResolver, EncodeOptions,
     EncodedImageBlock, EncodedVertexRequest, ImageDetail, ImageEncodeError, ImagePayloadLookup,
     ImagePayloadResolver, InMemoryContributionResolver, InMemoryImagePayloadResolver,
-    MAX_INLINE_IMAGE_BYTES, compute_projection_digest, effective_model,
-    encode_function_declaration, encode_tool_outcome, encode_vertex_request,
-    encode_vertex_request_with_options,
+    MAX_INLINE_IMAGE_BYTES, MAX_TOTAL_INLINE_IMAGE_BYTES, MAX_VERTEX_STOP_SEQUENCES,
+    compute_projection_digest, effective_model, encode_function_declaration, encode_tool_outcome,
+    encode_vertex_request, encode_vertex_request_with_options,
 };
 pub use error::{MalformedCorrelationKind, VertexError};
+pub use model_rules::{
+    MODEL_RULES, VertexModelCapabilities, model_capabilities,
+    model_supports_function_response_parts,
+};
 pub use oms_contracts::{EffortPolicy, ProviderEvent as ProviderStreamEvent, ThinkingEffort};
 pub use oms_provider_support::{
     DsmlHealMode, StreamHealConfig, ThinkingLoopConfig, ThinkingLoopDetection, ThinkingLoopKind,
@@ -114,6 +122,6 @@ pub use thinking::{
     GEMINI_25_BUDGET_MINIMAL, GEMINI_25_BUDGET_OFF, VertexCacheRetentionPlan, clamp_vertex_effort,
     default_vertex_effort, gemini_25_thinking_budget_for_effort, is_gemini_3_or_newer_model,
     is_gemini_25_flash_lite_model, is_gemini_25_model, map_vertex_service_tier_header,
-    resolve_gemini_25_thinking_budget, resolve_vertex_cache_retention,
-    resolve_vertex_thinking_config, supported_vertex_efforts,
+    map_vertex_service_tier_header_for_location, resolve_gemini_25_thinking_budget,
+    resolve_vertex_cache_retention, resolve_vertex_thinking_config, supported_vertex_efforts,
 };

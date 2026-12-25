@@ -5,13 +5,13 @@ use std::collections::VecDeque;
 
 use oms_contracts::ProviderEvent;
 use oms_provider_support::{
-    StreamHealChunk, StreamHealConfig, StreamMarkupHealer, ThinkingLoopConfig,
+    EventGate, StreamHealChunk, StreamHealConfig, StreamMarkupHealer, ThinkingLoopConfig,
     ThinkingLoopDetector, ThinkingLoopKind,
 };
 
 use super::{
-    EventSink, StreamAccumulator, ThoughtOrigin, append_same_chunk_text_tail, append_text_part,
-    append_thought_part,
+    StreamAccumulator, ThoughtOrigin, append_same_chunk_text_tail, append_text_part,
+    append_thought_part, send_gate_event,
 };
 use crate::error::VertexError;
 
@@ -334,10 +334,10 @@ pub(super) async fn ingest_healed_text_part(
     piece: &str,
     thought_sig: Option<String>,
     allow_coalesce: bool,
-    sink: &mut EventSink<'_>,
+    gate: &mut EventGate<'_>,
 ) -> Result<(), VertexError> {
     if !allow_coalesce {
-        flush_healer_into_parts(acc, sink).await?;
+        flush_healer_into_parts(acc, gate).await?;
     }
 
     if piece.is_empty() {
@@ -365,9 +365,12 @@ pub(super) async fn ingest_healed_text_part(
 
     if healed.text_delta.is_empty() {
         if !healed.thinking_delta.is_empty() {
-            sink.emit(ProviderEvent::ReasoningDelta {
-                delta: healed.thinking_delta.clone(),
-            })
+            send_gate_event(
+                gate,
+                ProviderEvent::ReasoningDelta {
+                    delta: healed.thinking_delta.clone(),
+                },
+            )
             .await?;
             append_thought_part(
                 &mut acc.parts,
@@ -444,7 +447,7 @@ pub(super) async fn ingest_healed_text_part(
         earlier_pending_sigs,
         thought_sig,
         effective_allow_coalesce,
-        sink,
+        gate,
     )
     .await
 }
@@ -455,12 +458,15 @@ pub(super) async fn emit_healed_chunk(
     earlier_pending_sigs: Vec<PendingTextSignature>,
     attached_sig: Option<String>,
     allow_coalesce: bool,
-    sink: &mut EventSink<'_>,
+    gate: &mut EventGate<'_>,
 ) -> Result<(), VertexError> {
     if !healed.thinking_delta.is_empty() {
-        sink.emit(ProviderEvent::ReasoningDelta {
-            delta: healed.thinking_delta.clone(),
-        })
+        send_gate_event(
+            gate,
+            ProviderEvent::ReasoningDelta {
+                delta: healed.thinking_delta.clone(),
+            },
+        )
         .await?;
         append_thought_part(
             &mut acc.parts,
@@ -483,9 +489,12 @@ pub(super) async fn emit_healed_chunk(
             append_text_part(&mut acc.parts, "", Some(sig), allow_coalesce);
         }
     } else {
-        sink.emit(ProviderEvent::TextDelta {
-            delta: healed.text_delta.clone(),
-        })
+        send_gate_event(
+            gate,
+            ProviderEvent::TextDelta {
+                delta: healed.text_delta.clone(),
+            },
+        )
         .await?;
         append_text_part(
             &mut acc.parts,
@@ -500,7 +509,7 @@ pub(super) async fn emit_healed_chunk(
 pub(super) async fn emit_healed_flush(
     acc: &mut StreamAccumulator,
     tail: StreamHealChunk,
-    sink: &mut EventSink<'_>,
+    gate: &mut EventGate<'_>,
 ) -> Result<(), VertexError> {
     let pending_sigs = acc.hooks.drain_pending_text_signatures();
     let (mut before_tail, after_tail): (Vec<_>, Vec<_>) = pending_sigs
@@ -512,9 +521,12 @@ pub(super) async fn emit_healed_flush(
     if !tail.text_delta.is_empty() && tail.thinking_delta.is_empty() && before_tail.is_empty() {
         if let Some(ref same_chunk_sig) = holdback_tail_sig {
             if append_same_chunk_text_tail(&mut acc.parts, &tail.text_delta, same_chunk_sig) {
-                sink.emit(ProviderEvent::TextDelta {
-                    delta: tail.text_delta.clone(),
-                })
+                send_gate_event(
+                    gate,
+                    ProviderEvent::TextDelta {
+                        delta: tail.text_delta.clone(),
+                    },
+                )
                 .await?;
                 emitted_same_chunk = true;
             }
@@ -544,7 +556,7 @@ pub(super) async fn emit_healed_flush(
             before_tail,
             attached_sig,
             tail_allow_coalesce,
-            sink,
+            gate,
         )
         .await?;
     }
@@ -561,10 +573,10 @@ pub(super) async fn emit_healed_flush(
 
 pub(super) async fn flush_healer_into_parts(
     acc: &mut StreamAccumulator,
-    sink: &mut EventSink<'_>,
+    gate: &mut EventGate<'_>,
 ) -> Result<(), VertexError> {
     if let Some(tail) = acc.hooks.flush_healer()? {
-        emit_healed_flush(acc, tail, sink).await?;
+        emit_healed_flush(acc, tail, gate).await?;
     }
     Ok(())
 }

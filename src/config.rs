@@ -195,12 +195,24 @@ impl VertexSafetySetting {
     }
 }
 
-/// Vertex AI shared-request service tier header control (matching upstream `google-vertex.ts`).
+/// Vertex AI shared-request service tier header control (`x-vertex-ai-llm-shared-request-type`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VertexServiceTier {
     Standard,
     Priority,
+    Flex,
+}
+
+impl VertexServiceTier {
+    /// Wire value for `x-vertex-ai-llm-shared-request-type`, or `None` for standard pay-as-you-go.
+    pub const fn as_wire_str(self) -> Option<&'static str> {
+        match self {
+            Self::Standard => None,
+            Self::Priority => Some("priority"),
+            Self::Flex => Some("flex"),
+        }
+    }
 }
 
 /// Configuration for [`crate::VertexGeminiProvider`].
@@ -264,7 +276,8 @@ pub struct VertexGeminiConfig {
     /// is [`CacheRetention::Default`].
     #[serde(default)]
     pub cache_retention: CacheRetention,
-    /// Optional Vertex request priority header control (`X-Vertex-AI-LLM-Shared-Request-Type: priority`).
+    /// Optional Vertex request service tier header control (`x-vertex-ai-llm-shared-request-type`).
+    /// `Flex` is sent only when [`Self::location`] is [`VertexLocation::Global`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_tier: Option<VertexServiceTier>,
     /// Redirect reauthorization policy passed to [`oms_sdk::HttpCredentialBroker`].

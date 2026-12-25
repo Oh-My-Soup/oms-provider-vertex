@@ -155,7 +155,8 @@ fn build_scoped_broker(
 
     let broker = ScopedHttpCredentialBroker::new(LiveEpochFence::initial())
         .expect("broker")
-        .with_redactor(redactor);
+        .with_redactor(redactor)
+        .expect("redactor");
     broker
         .register_secret(entry.clone())
         .expect("register secret");
@@ -1616,10 +1617,12 @@ fn streaming_provider(
     let broker = StreamingBroker {
         response: Mutex::new(Some(response)),
     };
-    let provider = VertexGeminiProvider::new(stream_config(), Arc::new(broker))
-        .unwrap()
-        .with_clock(Arc::new(FixedClock::new(1_700_000_000_000)))
-        .with_retry_policy(RetryPolicy::no_retry());
+    let provider = VertexGeminiProvider::new(
+        stream_config().with_retry_policy(RetryPolicy::no_retry()),
+        Arc::new(broker),
+    )
+    .unwrap()
+    .with_clock(Arc::new(FixedClock::new(1_700_000_000_000)));
     (provider, sender)
 }
 
@@ -2696,7 +2699,6 @@ async fn broken_off_finish_reason_suppresses_tool_calls_and_replay_attachments()
             "must not emit ToolCallProposed for broken finishReason={broken}"
         );
     }
-
     // With StreamMarkupHealer active, a broken-off reply still flushes arrived buffered text and
     // routed reasoning while suppressing tool calls and replay attachments.
     let healed_payload = json!({

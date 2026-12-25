@@ -1,12 +1,14 @@
 //! Behavior-named regression tests for `oms-provider-vertex`:
-//! - Pre-delta transient HTTP retries (`408`/`424`/`429`/`500`/`502`/`503`/`504`/`529`) +
-//!   `Retry-After` handling + `ScopedHttpCredentialBroker` & `RedirectPolicy::DenyAll` preservation
-//! - Non-retry invariant once any observable assistant delta has crossed downstream (`R9`, `R13`)
-//! - Benign empty-completion retries via `evaluate_empty_completion_retry`
-//! - Native multimodal Vertex `inlineData` encoding for `ContentBlock::ImageRef` + fail-closed
-//!   MIME allowlist, size-cap, SHA-256 digest, and missing-resolver rejections
-//! - `ModelRequestOptions` (`SamplingParams`, `ServiceTier`, `CacheRetention`) via
-//!   `Provider::stream_turn_with_options`
+//! - Pre-delta transient HTTP retries (`408`/`424`/`429`/`500`/`502`/`503`/`504`/`529`),
+//!   `Retry-After`, in-band transient errors, premature EOF, non-retry of `TimedOut`, and
+//!   `ScopedHttpCredentialBroker` & `RedirectPolicy::DenyAll` preservation
+//! - Immediate first `RequestAcknowledged` delivery and strict non-retry post-delta (`R9`, `R13`)
+//! - Benign empty-completion retries via `is_benign_empty_completion` (including `thoughtsTokenCount`)
+//! - Native multimodal Vertex `inlineData` encoding (Gemini 3+ `functionResponse.parts`, Gemini 2.x
+//!   labeled follow-up turn, 20 MiB request cap, graceful degradation for GIF/missing/oversized/no
+//!   resolver, and fail-closed MIME/digest/empty validation)
+//! - Per-request `ModelRequestOptions` (`SamplingParams`, 5-stop-sequence cap, `ServiceTier` with
+//!   global-only `flex`, `CacheRetention`) via `Provider::stream_turn_with_options`
 
 #![forbid(unsafe_code)]
 
@@ -25,15 +27,17 @@ use oms_contracts::{
     AttemptId, AuthorizationDomain, BlobRef, BranchId, CacheRetention, CanonicalMessage,
     ContentBlock, ContentDigest, ExecutionOwner, HttpBrokerRequest, HttpBrokerResponse,
     LogicalCallId, MessageRole, ModelRequestOptions, ModelRole, ProviderAccountAffinity,
-    ProviderCallId, ProviderEvent, ProviderFinishReason, ProviderRequestPlan, RedirectPolicy,
-    RunId, SamplingParams, SecretHandleId, ServiceTier, SessionId, ToolCallSpec, ToolOutcome,
-    ToolOutput, ToolResultBlock, TurnId,
+    ProviderCallId, ProviderEvent, ProviderFinishReason, ProviderRequestEnvelope,
+    ProviderRequestPlan, RedirectPolicy, RunId, SamplingParams, SecretHandleId, ServiceTier,
+    SessionId, ToolCallSpec, ToolOutcome, ToolOutput, ToolResultBlock, TurnId,
 };
 use oms_provider_support::encode_base64;
 use oms_provider_vertex::{
     EncodeOptions, FixedClock, ImageEncodeError, InMemoryImagePayloadResolver,
-    MAX_INLINE_IMAGE_BYTES, RetryPolicy, VertexError, VertexGeminiConfig, VertexGeminiProvider,
-    VertexLocation, VertexServiceTier, VertexThinkingConfig, encode_vertex_request_with_options,
+    MAX_INLINE_IMAGE_BYTES, MAX_VERTEX_STOP_SEQUENCES, RetryPolicy, VertexError,
+    VertexGeminiConfig, VertexGeminiProvider, VertexLocation, VertexServiceTier,
+    VertexThinkingConfig, encode_vertex_request_with_options,
+    model_supports_function_response_parts,
 };
 use oms_sdk::{HttpBrokerStreamResponse, HttpCredentialBroker, Provider, SdkError};
 use oms_security_runtime::{
@@ -47,6 +51,14 @@ use tokio::{
     sync::mpsc,
 };
 use url::Url;
+
+fn sha256_blob_ref(bytes: &[u8]) -> BlobRef {
+    BlobRef::new(format!(
+        "blob:sha256:{}",
+        ContentDigest::sha256_of(bytes).as_hex()
+    ))
+    .unwrap()
+}
 
 #[derive(Debug, Clone)]
 struct CapturedHttpRequest {
@@ -151,7 +163,8 @@ fn build_scoped_broker(
 
     let broker = ScopedHttpCredentialBroker::new(LiveEpochFence::initial())
         .expect("broker")
-        .with_redactor(redactor);
+        .with_redactor(redactor)
+        .expect("redactor");
     broker.register_secret(entry).expect("register secret");
 
     (handle, Arc::new(broker))
@@ -191,8 +204,8 @@ fn mk_plan(turn_id: u64, messages: Vec<CanonicalMessage>) -> ProviderRequestPlan
         projection_constraints: None,
         cache_routing_key: None,
         prefix_fingerprint: None,
-        authorization_domain: AuthorizationDomain::new("domain-vertex-retry-opts").unwrap(),
-        plan_digest: ContentDigest::sha256_of(format!("vertex-retry-opts-{turn_id}").as_bytes()),
+        authorization_domain: AuthorizationDomain::new("domain-vertex-options").unwrap(),
+        plan_digest: ContentDigest::sha256_of(format!("vertex-options-{turn_id}").as_bytes()),
     }
 }
 
@@ -347,11 +360,11 @@ struct ScriptedHttpReply {
 
 fn mock_config() -> VertexGeminiConfig {
     VertexGeminiConfig::new(
-        "gcp-retry-opts-proj",
+        "gcp-retry-proj",
         VertexLocation::Global,
         "gemini-2.5-pro",
-        ProviderAccountAffinity::new("acct-retry-opts").unwrap(),
-        SecretHandleId::new("vertex-retry-opts-oauth").unwrap(),
+        ProviderAccountAffinity::new("acct-vertex-retry").unwrap(),
+        SecretHandleId::new("vertex-retry-oauth").unwrap(),
     )
 }
 
@@ -519,9 +532,9 @@ async fn all_supported_transient_http_codes_retry_while_non_retryable_codes_fail
                 redirect_count: 0,
             }),
         ]));
-        let provider = VertexGeminiProvider::new(mock_config(), broker.clone())
-            .unwrap()
-            .with_retry_policy(fast_policy);
+        let provider =
+            VertexGeminiProvider::new(mock_config().with_retry_policy(fast_policy), broker.clone())
+                .unwrap();
         let (tx, _rx) = mpsc::channel(16);
         let res = provider
             .stream_turn_typed(user_text_plan("ping"), tx)
@@ -562,9 +575,9 @@ async fn all_supported_transient_http_codes_retry_while_non_retryable_codes_fail
             final_url: "https://aiplatform.googleapis.com".to_owned(),
             redirect_count: 0,
         })]));
-        let provider = VertexGeminiProvider::new(mock_config(), broker.clone())
-            .unwrap()
-            .with_retry_policy(fast_policy);
+        let provider =
+            VertexGeminiProvider::new(mock_config().with_retry_policy(fast_policy), broker.clone())
+                .unwrap();
         let (tx, _rx) = mpsc::channel(16);
         let err = provider
             .stream_turn_typed(user_text_plan("ping"), tx)
@@ -618,10 +631,10 @@ async fn retry_after_delta_seconds_and_http_date_govern_backoff_deterministicall
         .with_max_delay(Duration::from_secs(30))
         .with_max_total_wait(Duration::from_secs(60));
 
-    let provider = VertexGeminiProvider::new(mock_config(), broker.clone())
-        .unwrap()
-        .with_clock(clock)
-        .with_retry_policy(policy);
+    let provider =
+        VertexGeminiProvider::new(mock_config().with_retry_policy(policy), broker.clone())
+            .unwrap()
+            .with_clock(clock);
 
     let start = tokio::time::Instant::now();
     let (tx, _rx) = mpsc::channel(16);
@@ -765,13 +778,15 @@ async fn mid_stream_failure_after_assistant_delta_is_never_retried() {
         },
     ]));
 
-    let provider = VertexGeminiProvider::new(mock_config(), broker.clone())
-        .unwrap()
-        .with_retry_policy(
+    let provider = VertexGeminiProvider::new(
+        mock_config().with_retry_policy(
             RetryPolicy::default()
                 .with_max_attempts(4)
                 .with_base_delay(Duration::from_millis(1)),
-        );
+        ),
+        broker.clone(),
+    )
+    .unwrap();
 
     let (tx, rx) = mpsc::channel(32);
     let err = provider
@@ -826,13 +841,15 @@ async fn pre_delta_connection_reset_before_any_output_retries_without_duplicate_
         },
     ]));
 
-    let provider = VertexGeminiProvider::new(mock_config(), broker.clone())
-        .unwrap()
-        .with_retry_policy(
+    let provider = VertexGeminiProvider::new(
+        mock_config().with_retry_policy(
             RetryPolicy::default()
                 .with_max_attempts(3)
                 .with_base_delay(Duration::from_millis(1)),
-        );
+        ),
+        broker.clone(),
+    )
+    .unwrap();
 
     let (tx, rx) = mpsc::channel(32);
     let result = provider
@@ -885,9 +902,11 @@ async fn benign_empty_completion_retries_and_falls_back_cleanly_when_budget_exha
         }),
     ]));
 
-    let provider = VertexGeminiProvider::new(mock_config(), recovering_broker.clone())
-        .unwrap()
-        .with_retry_policy(fast_policy);
+    let provider = VertexGeminiProvider::new(
+        mock_config().with_retry_policy(fast_policy),
+        recovering_broker.clone(),
+    )
+    .unwrap();
     let (tx, rx) = mpsc::channel(32);
     let recovered = provider
         .stream_turn_typed(user_text_plan("recover empty"), tx)
@@ -935,9 +954,11 @@ async fn benign_empty_completion_retries_and_falls_back_cleanly_when_budget_exha
             redirect_count: 0,
         }),
     ]));
-    let exhausted_provider = VertexGeminiProvider::new(mock_config(), exhausted_broker.clone())
-        .unwrap()
-        .with_retry_policy(fast_policy.with_empty_completion_retries(1));
+    let exhausted_provider = VertexGeminiProvider::new(
+        mock_config().with_retry_policy(fast_policy.with_empty_completion_retries(1)),
+        exhausted_broker.clone(),
+    )
+    .unwrap();
     let (tx_ex, rx_ex) = mpsc::channel(32);
     let exhausted = exhausted_provider
         .stream_turn_typed(user_text_plan("stay empty"), tx_ex)
@@ -972,9 +993,11 @@ async fn benign_empty_completion_retries_and_falls_back_cleanly_when_budget_exha
         final_url: "https://aiplatform.googleapis.com".to_owned(),
         redirect_count: 0,
     })]));
-    let safety_provider = VertexGeminiProvider::new(mock_config(), safety_broker.clone())
-        .unwrap()
-        .with_retry_policy(fast_policy);
+    let safety_provider = VertexGeminiProvider::new(
+        mock_config().with_retry_policy(fast_policy),
+        safety_broker.clone(),
+    )
+    .unwrap();
     let (tx_safe, rx_safe) = mpsc::channel(32);
     let safe_res = safety_provider
         .stream_turn_typed(user_text_plan("blocked"), tx_safe)
@@ -998,11 +1021,10 @@ async fn benign_empty_completion_retries_and_falls_back_cleanly_when_budget_exha
 #[tokio::test]
 async fn multimodal_image_ref_encodes_native_vertex_inline_data_over_mock_server() {
     let png_bytes = b"\x89PNG\r\n\x1a\nvertex-png-payload".to_vec();
-    let png_digest = ContentDigest::sha256_of(&png_bytes);
-    let png_ref = BlobRef::new(format!("blob:sha256:{}", png_digest.as_hex())).unwrap();
+    let png_ref = sha256_blob_ref(&png_bytes);
 
     let webp_bytes = b"RIFF\x00\x00\x00\x00WEBPscreenshot".to_vec();
-    let webp_ref = BlobRef::new("blob:tool-screenshot-webp").unwrap();
+    let webp_ref = sha256_blob_ref(&webp_bytes);
 
     let mut image_resolver = InMemoryImagePayloadResolver::new();
     image_resolver.insert(png_ref.clone(), png_bytes.clone());
@@ -1141,17 +1163,93 @@ async fn multimodal_image_ref_encodes_native_vertex_inline_data_over_mock_server
         })
     );
 
+    // Gemini 2.5 keeps functionResponse turn pure and places labeled tool images in a follow-up user turn.
     let tool_turn_parts = body["contents"][2]["parts"].as_array().unwrap();
+    assert_eq!(tool_turn_parts.len(), 1);
     assert_eq!(
         tool_turn_parts[0]["functionResponse"]["name"],
         "capture_screen"
     );
     assert_eq!(
         tool_turn_parts[0]["functionResponse"]["response"],
-        json!({ "output": "captured" })
+        json!({ "output": "captured\n[image 1]" })
+    );
+    let followup_parts = body["contents"][3]["parts"].as_array().unwrap();
+    assert_eq!(followup_parts[0], json!({ "text": "[image 1]" }));
+    assert_eq!(
+        followup_parts[1],
+        json!({
+            "inlineData": {
+                "mimeType": "image/webp",
+                "data": encode_base64(&webp_bytes),
+            }
+        })
+    );
+
+    // Gemini 3+ places tool-result images directly inside `functionResponse.parts`.
+    assert!(!model_supports_function_response_parts("gemini-2.5-pro"));
+    assert!(model_supports_function_response_parts(
+        "gemini-3-flash-preview"
+    ));
+    let mut g3_plan = mk_plan(
+        3,
+        vec![
+            mk_msg(
+                1,
+                None,
+                1,
+                MessageRole::Assistant,
+                vec![ContentBlock::ToolCall(ToolCallSpec {
+                    logical_call_id: call_id,
+                    provider_call_id: Some(ProviderCallId::new("fc_shot_1").unwrap()),
+                    provider_item_id: None,
+                    execution_owner: ExecutionOwner::Host,
+                    tool_name: "capture_screen".to_owned(),
+                    arguments_json: json!({}),
+                })],
+            ),
+            mk_msg(
+                2,
+                Some(1),
+                1,
+                MessageRole::Tool,
+                vec![ContentBlock::ToolResult(ToolResultBlock {
+                    logical_call_id: call_id,
+                    provider_call_id: Some(ProviderCallId::new("fc_shot_1").unwrap()),
+                    provider_item_id: None,
+                    tool_name: "capture_screen".to_owned(),
+                    outcome: ToolOutcome::Completed {
+                        output: ToolOutput {
+                            content_blocks: vec![ContentBlock::ImageRef {
+                                blob_ref: sha256_blob_ref(&webp_bytes),
+                                media_type: "image/webp".to_owned(),
+                            }],
+                            details_json: Value::Null,
+                            is_error: false,
+                            artifacts: Vec::new(),
+                        },
+                    },
+                })],
+            ),
+        ],
+    );
+    g3_plan.model = "gemini-3-pro-preview".to_owned();
+    let mut g3_resolver = InMemoryImagePayloadResolver::new();
+    g3_resolver.insert(sha256_blob_ref(&webp_bytes), webp_bytes.clone());
+    let encoded_g3 = encode_vertex_request_with_options(
+        &mock_config(),
+        &g3_plan,
+        &EncodeOptions::new().with_image_resolver(&g3_resolver),
+    )
+    .unwrap();
+    let g3_contents = encoded_g3.body["contents"].as_array().unwrap();
+    assert_eq!(g3_contents.len(), 2);
+    assert_eq!(
+        g3_contents[1]["parts"][0]["functionResponse"]["response"],
+        json!({ "output": "Returned 1 image." })
     );
     assert_eq!(
-        tool_turn_parts[1],
+        g3_contents[1]["parts"][0]["functionResponse"]["parts"][0],
         json!({
             "inlineData": {
                 "mimeType": "image/webp",
@@ -1162,22 +1260,28 @@ async fn multimodal_image_ref_encodes_native_vertex_inline_data_over_mock_server
 }
 
 #[tokio::test]
-async fn multimodal_image_ref_fails_closed_on_invalid_mime_oversized_tampered_and_missing_resolver()
-{
+async fn multimodal_image_ref_validates_fail_closed_and_degrades_gif_oversized_missing_or_unconfigured()
+ {
     let config = mock_config();
     let mut resolver = InMemoryImagePayloadResolver::new();
 
-    let valid_ref = BlobRef::new("blob:valid-img").unwrap();
-    resolver.insert(valid_ref.clone(), b"valid-bytes".to_vec());
+    let valid_bytes = b"valid-bytes".to_vec();
+    let valid_ref = sha256_blob_ref(&valid_bytes);
+    resolver.insert(valid_ref.clone(), valid_bytes.clone());
 
-    let empty_ref = BlobRef::new("blob:empty-img").unwrap();
+    let gif_bytes = b"GIF89a-payload".to_vec();
+    let gif_ref = sha256_blob_ref(&gif_bytes);
+    resolver.insert(gif_ref.clone(), gif_bytes);
+
+    let empty_ref = sha256_blob_ref(&[]);
     resolver.insert(empty_ref.clone(), Vec::new());
 
-    let oversized_ref = BlobRef::new("blob:oversized-img").unwrap();
-    resolver.insert(
-        oversized_ref.clone(),
-        vec![0xABu8; MAX_INLINE_IMAGE_BYTES + 1],
-    );
+    let oversized_bytes = vec![0xABu8; MAX_INLINE_IMAGE_BYTES + 1];
+    let oversized_ref = sha256_blob_ref(&oversized_bytes);
+    resolver.insert(oversized_ref.clone(), oversized_bytes);
+
+    let non_hashed_ref = BlobRef::new("blob:unhashed-legacy").unwrap();
+    resolver.insert(non_hashed_ref.clone(), valid_bytes);
 
     let tampered_ref = BlobRef::new(
         "blob:sha256:0000000000000000000000000000000000000000000000000000000000000000",
@@ -1185,7 +1289,10 @@ async fn multimodal_image_ref_fails_closed_on_invalid_mime_oversized_tampered_an
     .unwrap();
     resolver.insert(tampered_ref.clone(), b"tampered-image".to_vec());
 
-    let missing_ref = BlobRef::new("blob:not-in-store").unwrap();
+    let missing_ref = BlobRef::new(
+        "blob:sha256:1111111111111111111111111111111111111111111111111111111111111111",
+    )
+    .unwrap();
 
     let image_plan = |blob_ref: BlobRef, media_type: &str| {
         mk_plan(
@@ -1203,7 +1310,7 @@ async fn multimodal_image_ref_fails_closed_on_invalid_mime_oversized_tampered_an
         )
     };
 
-    // 1. Disallowed / injected MIME types fail closed.
+    // 1. Disallowed / injected MIME types fail closed when a resolver is attached.
     for bad_mime in [
         "image/svg+xml",
         "image/jpg",
@@ -1225,22 +1332,7 @@ async fn multimodal_image_ref_fails_closed_on_invalid_mime_oversized_tampered_an
         );
     }
 
-    // 2. Oversized payload (> 20 MiB) fails closed.
-    let err_large = encode_vertex_request_with_options(
-        &config,
-        &image_plan(oversized_ref, "image/png"),
-        &EncodeOptions::new().with_image_resolver(&resolver),
-    )
-    .unwrap_err();
-    assert!(matches!(
-        err_large,
-        VertexError::ImageEncode(ImageEncodeError::PayloadTooLarge {
-            byte_len,
-            max_bytes: MAX_INLINE_IMAGE_BYTES,
-        }) if byte_len == MAX_INLINE_IMAGE_BYTES + 1
-    ));
-
-    // 3. Empty payload fails closed.
+    // 2. Empty payload fails closed.
     let err_empty = encode_vertex_request_with_options(
         &config,
         &image_plan(empty_ref, "image/jpeg"),
@@ -1252,10 +1344,22 @@ async fn multimodal_image_ref_fails_closed_on_invalid_mime_oversized_tampered_an
         VertexError::ImageEncode(ImageEncodeError::EmptyPayload { .. })
     ));
 
+    // 3. Non-content-addressed BlobRef fails closed.
+    let err_unhashed = encode_vertex_request_with_options(
+        &config,
+        &image_plan(non_hashed_ref, "image/png"),
+        &EncodeOptions::new().with_image_resolver(&resolver),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err_unhashed,
+        VertexError::ImageEncode(ImageEncodeError::NotContentAddressed { .. })
+    ));
+
     // 4. Tampered SHA-256 digest fails closed.
     let err_digest = encode_vertex_request_with_options(
         &config,
-        &image_plan(tampered_ref, "image/gif"),
+        &image_plan(tampered_ref, "image/png"),
         &EncodeOptions::new().with_image_resolver(&resolver),
     )
     .unwrap_err();
@@ -1264,47 +1368,55 @@ async fn multimodal_image_ref_fails_closed_on_invalid_mime_oversized_tampered_an
         VertexError::ImageEncode(ImageEncodeError::DigestMismatch(_))
     ));
 
-    // 5. Missing blob in configured resolver fails closed.
-    let err_missing = encode_vertex_request_with_options(
+    // 5. GIF, oversized payload (> 20 MiB), missing/deleted blob, and missing resolver degrade
+    //    cleanly to `[image_ref: ...]` placeholder text so session history stays operable.
+    let gif_encoded = encode_vertex_request_with_options(
         &config,
-        &image_plan(missing_ref, "image/png"),
+        &image_plan(gif_ref.clone(), "image/gif"),
         &EncodeOptions::new().with_image_resolver(&resolver),
     )
-    .unwrap_err();
-    assert!(matches!(
-        err_missing,
-        VertexError::ImageEncode(ImageEncodeError::MissingPayload { .. })
-    ));
+    .expect("GIF must degrade to placeholder text on Vertex Gemini");
+    assert_eq!(
+        gif_encoded.body["contents"][0]["parts"][0],
+        json!({ "text": format!("[image_ref: image/gif {gif_ref}]") })
+    );
 
-    // 6. Missing resolver on provider fails closed BEFORE any HTTP request is issued.
-    let broker = Arc::new(QueuedHttpBroker::new(Vec::new()));
-    let provider = VertexGeminiProvider::new(config, broker.clone()).unwrap();
-    let (tx, _rx) = mpsc::channel(8);
-    let err_no_resolver = provider
-        .stream_turn_typed(image_plan(valid_ref.clone(), "image/png"), tx)
-        .await
-        .unwrap_err();
-    assert!(matches!(
-        err_no_resolver,
-        VertexError::MissingImageResolver { ref blob_ref } if blob_ref == &valid_ref
-    ));
-    assert_eq!(broker.attempts(), 0);
+    let large_encoded = encode_vertex_request_with_options(
+        &config,
+        &image_plan(oversized_ref.clone(), "image/png"),
+        &EncodeOptions::new().with_image_resolver(&resolver),
+    )
+    .expect("oversized image must degrade to placeholder text");
+    assert_eq!(
+        large_encoded.body["contents"][0]["parts"][0],
+        json!({ "text": format!("[image_ref: image/png {oversized_ref}]") })
+    );
 
-    // 7. Invalid MIME without resolver still fails closed as UnsupportedMediaType.
-    let (tx_bad, _rx_bad) = mpsc::channel(8);
-    let err_bad_no_resolver = provider
-        .stream_turn_typed(image_plan(valid_ref, "image/svg+xml"), tx_bad)
-        .await
-        .unwrap_err();
-    assert!(matches!(
-        err_bad_no_resolver,
-        VertexError::ImageEncode(ImageEncodeError::UnsupportedMediaType { .. })
-    ));
-    assert_eq!(broker.attempts(), 0);
+    let missing_encoded = encode_vertex_request_with_options(
+        &config,
+        &image_plan(missing_ref.clone(), "image/png"),
+        &EncodeOptions::new().with_image_resolver(&resolver),
+    )
+    .expect("deleted/missing blob must degrade to placeholder text");
+    assert_eq!(
+        missing_encoded.body["contents"][0]["parts"][0],
+        json!({ "text": format!("[image_ref: image/png {missing_ref}]") })
+    );
+
+    let no_resolver_encoded = encode_vertex_request_with_options(
+        &config,
+        &image_plan(valid_ref.clone(), "image/png"),
+        &EncodeOptions::new(),
+    )
+    .expect("missing resolver must preserve placeholder text");
+    assert_eq!(
+        no_resolver_encoded.body["contents"][0]["parts"][0],
+        json!({ "text": format!("[image_ref: image/png {valid_ref}]") })
+    );
 }
 
 // ============================================================================
-// 5. ModelRequestOptions (`SamplingParams`, `ServiceTier`, `CacheRetention`)
+// 5. Per-Request ModelRequestOptions (`SamplingParams`, `ServiceTier`, `CacheRetention`)
 // ============================================================================
 
 #[tokio::test]
@@ -1333,13 +1445,13 @@ async fn model_request_options_encode_generation_config_and_service_tier_against
 
     let override_base = format!("http://{addr}/v1");
     let expected_url = format!(
-        "http://{addr}/v1/projects/gcp-opts/locations/europe-west4/publishers/google/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+        "http://{addr}/v1/projects/gcp-opts/locations/global/publishers/google/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
     );
     let (handle, broker) = build_scoped_broker(&expected_url, "vertex-opts-oauth", "ya29.opts");
 
     let config = VertexGeminiConfig::new(
         "gcp-opts",
-        VertexLocation::parse("europe-west4").unwrap(),
+        VertexLocation::Global,
         "gemini-2.5-pro",
         ProviderAccountAffinity::new("acct-opts").unwrap(),
         handle,
@@ -1347,7 +1459,7 @@ async fn model_request_options_encode_generation_config_and_service_tier_against
     .with_endpoint_override(&override_base)
     .with_max_output_tokens(4096)
     .with_thinking(VertexThinkingConfig::with_budget(1024))
-    .with_cached_content("projects/gcp-opts/locations/europe-west4/cachedContents/cache-42")
+    .with_cached_content("projects/gcp-opts/locations/global/cachedContents/cache-42")
     .with_service_tier(VertexServiceTier::Priority);
 
     let provider = VertexGeminiProvider::new(config, broker).unwrap();
@@ -1373,11 +1485,14 @@ async fn model_request_options_encode_generation_config_and_service_tier_against
         .unwrap();
     let (tx1, _rx1) = mpsc::channel(16);
     provider
-        .stream_turn_with_options(user_text_plan("turn one"), opts_full, tx1)
+        .stream_turn_with_options(
+            ProviderRequestEnvelope::new(user_text_plan("turn one"), opts_full),
+            tx1,
+        )
         .await
         .expect("stream_turn_with_options full");
 
-    // Request 2: ServiceTier::Slow overrides config Priority -> "flex" + CacheRetention::Ephemeral.
+    // Request 2: ServiceTier::Slow overrides config Priority -> "flex" on global endpoint.
     let opts_slow = ModelRequestOptions::new()
         .with_service_tier(ServiceTier::Slow)
         .with_cache_retention(CacheRetention::Ephemeral)
@@ -1385,7 +1500,10 @@ async fn model_request_options_encode_generation_config_and_service_tier_against
         .unwrap();
     let (tx2, _rx2) = mpsc::channel(16);
     provider
-        .stream_turn_with_options(user_text_plan("turn two"), opts_slow, tx2)
+        .stream_turn_with_options(
+            ProviderRequestEnvelope::new(user_text_plan("turn two"), opts_slow),
+            tx2,
+        )
         .await
         .expect("stream_turn_with_options slow");
 
@@ -1393,7 +1511,10 @@ async fn model_request_options_encode_generation_config_and_service_tier_against
     let opts_ultra = ModelRequestOptions::new().with_service_tier(ServiceTier::UltraFast);
     let (tx3, _rx3) = mpsc::channel(16);
     provider
-        .stream_turn_with_options(user_text_plan("turn three"), opts_ultra, tx3)
+        .stream_turn_with_options(
+            ProviderRequestEnvelope::new(user_text_plan("turn three"), opts_ultra),
+            tx3,
+        )
         .await
         .expect("stream_turn_with_options ultra_fast");
 
@@ -1427,12 +1548,12 @@ async fn model_request_options_encode_generation_config_and_service_tier_against
     assert_eq!(gen1["thinkingConfig"]["thinkingBudget"], json!(1024));
     assert_eq!(
         body1["cachedContent"],
-        json!("projects/gcp-opts/locations/europe-west4/cachedContents/cache-42")
+        json!("projects/gcp-opts/locations/global/cachedContents/cache-42")
     );
     assert!(body1.get("cacheRetention").is_none());
     assert!(body1.get("cache_retention").is_none());
 
-    // Verify Request 2 wire JSON and flex header override.
+    // Verify Request 2 wire JSON and flex header override on Global.
     assert_eq!(
         reqs[1]
             .headers
@@ -1467,4 +1588,234 @@ async fn model_request_options_encode_generation_config_and_service_tier_against
     let body4: Value = serde_json::from_slice(&reqs[3].body).unwrap();
     assert_eq!(body4["generationConfig"]["maxOutputTokens"], json!(4096));
     assert!(body4["generationConfig"].get("temperature").is_none());
+}
+
+#[test]
+fn vertex_flex_service_tier_header_emitted_only_on_global_location_and_stop_cap_enforced() {
+    let broker = Arc::new(QueuedHttpBroker::new(Vec::new()));
+    let plan = user_text_plan("check tier");
+
+    // Global endpoint emits "flex" both from config and from ModelRequestOptions::Slow.
+    let global_cfg = mock_config().with_service_tier(VertexServiceTier::Flex);
+    let global_encoded =
+        encode_vertex_request_with_options(&global_cfg, &plan, &EncodeOptions::new()).unwrap();
+    let global_provider = VertexGeminiProvider::new(global_cfg, broker.clone()).unwrap();
+    let global_req = global_provider.build_http_request(&global_encoded).unwrap();
+    assert_eq!(
+        global_req
+            .headers
+            .get("x-vertex-ai-llm-shared-request-type")
+            .map(String::as_str),
+        Some("flex")
+    );
+
+    // Regional endpoint omits "flex" both from config and from ModelRequestOptions::Slow.
+    let regional_cfg = VertexGeminiConfig::new(
+        "gcp-reg",
+        VertexLocation::parse("europe-west4").unwrap(),
+        "gemini-2.5-pro",
+        ProviderAccountAffinity::new("acct-reg").unwrap(),
+        SecretHandleId::new("vertex-reg-oauth").unwrap(),
+    )
+    .with_service_tier(VertexServiceTier::Flex);
+    let regional_encoded =
+        encode_vertex_request_with_options(&regional_cfg, &plan, &EncodeOptions::new()).unwrap();
+    let regional_provider = VertexGeminiProvider::new(regional_cfg, broker).unwrap();
+    let regional_req_cfg = regional_provider
+        .build_http_request(&regional_encoded)
+        .unwrap();
+    assert!(
+        !regional_req_cfg
+            .headers
+            .contains_key("x-vertex-ai-llm-shared-request-type")
+    );
+    let regional_req_opt = regional_provider
+        .build_http_request_with_options(
+            &regional_encoded,
+            &ModelRequestOptions::new().with_service_tier(ServiceTier::Slow),
+        )
+        .unwrap();
+    assert!(
+        !regional_req_opt
+            .headers
+            .contains_key("x-vertex-ai-llm-shared-request-type")
+    );
+
+    // More than 5 stop sequences are rejected fail-closed.
+    let six_stops: Vec<String> = (1..=MAX_VERTEX_STOP_SEQUENCES + 1)
+        .map(|idx| format!("STOP_{idx}"))
+        .collect();
+    let opts = ModelRequestOptions::new()
+        .with_sampling(
+            SamplingParams::new()
+                .with_stop_sequences(six_stops)
+                .unwrap(),
+        )
+        .unwrap();
+    let err = encode_vertex_request_with_options(
+        &mock_config(),
+        &plan,
+        &EncodeOptions::new().with_request_options(&opts),
+    )
+    .expect_err("Vertex Gemini must reject > 5 stop sequences");
+    assert!(matches!(err, VertexError::InvalidConfig(_)));
+    assert!(matches!(SdkError::from(err), SdkError::InvalidArgument(_)));
+}
+
+#[tokio::test]
+async fn request_acknowledged_survives_pre_delta_stream_error() {
+    let sse_headers = BTreeMap::from([("content-type".to_owned(), "text/event-stream".to_owned())]);
+    let metadata_chunk = format!(
+        "data: {}\n\n",
+        json!({ "responseId": "vtx_ack_before_fail", "candidates": [] })
+    );
+    let broker = Arc::new(QueuedStreamBroker::new(vec![ScriptedStream {
+        status: 200,
+        headers: sse_headers,
+        chunks: vec![
+            Ok(metadata_chunk.into_bytes()),
+            Err(SdkError::connection_lost("connection dropped before text")),
+        ],
+    }]));
+    let provider = VertexGeminiProvider::new(
+        mock_config().with_retry_policy(RetryPolicy::no_retry()),
+        broker,
+    )
+    .unwrap();
+
+    let (tx, rx) = mpsc::channel(16);
+    let err = provider
+        .stream_turn_typed(user_text_plan("ack test"), tx)
+        .await
+        .expect_err("connection loss must fail");
+    let events = drain_events(rx).await;
+
+    assert!(matches!(
+        err,
+        VertexError::Broker(SdkError::ConnectionLost(_))
+    ));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|ev| matches!(
+                ev,
+                ProviderEvent::RequestAcknowledged { response_id, .. }
+                    if response_id.as_deref() == Some("vtx_ack_before_fail")
+            ))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn timed_out_fails_immediately_while_in_band_unavailable_and_thoughts_only_empty_retry() {
+    let fast_policy = RetryPolicy::default()
+        .with_max_attempts(3)
+        .with_base_delay(Duration::from_millis(10))
+        .with_empty_completion_retries(2);
+
+    // 1. TimedOut is fatal and fails in 1 attempt.
+    let timeout_broker = Arc::new(QueuedHttpBroker::new(vec![
+        Err(SdkError::TimedOut("120s vertex timeout".to_owned())),
+        Ok(HttpBrokerResponse {
+            status: 200,
+            headers: BTreeMap::from([("content-type".to_owned(), "text/event-stream".to_owned())]),
+            body: sse_text_reply("vtx_never", "must not run").into_bytes(),
+            final_url: "https://aiplatform.googleapis.com".to_owned(),
+            redirect_count: 0,
+        }),
+    ]));
+    let timeout_provider = VertexGeminiProvider::new(
+        mock_config().with_retry_policy(fast_policy),
+        timeout_broker.clone(),
+    )
+    .unwrap();
+    let (tx_to, _rx_to) = mpsc::channel(8);
+    let err = timeout_provider
+        .stream_turn_typed(user_text_plan("timeout"), tx_to)
+        .await
+        .expect_err("TimedOut must not retry");
+    assert!(matches!(err, VertexError::Broker(SdkError::TimedOut(_))));
+    assert_eq!(timeout_broker.attempts(), 1);
+
+    // 2. Pre-delta in-band UNAVAILABLE error retries cleanly.
+    let in_band_broker = Arc::new(QueuedHttpBroker::new(vec![
+        Ok(HttpBrokerResponse {
+            status: 200,
+            headers: BTreeMap::from([("content-type".to_owned(), "text/event-stream".to_owned())]),
+            body: b"data: {\"error\":{\"code\":503,\"status\":\"UNAVAILABLE\",\"message\":\"transient\"}}\n\n"
+                .to_vec(),
+            final_url: "https://aiplatform.googleapis.com".to_owned(),
+            redirect_count: 0,
+        }),
+        Ok(HttpBrokerResponse {
+            status: 200,
+            headers: BTreeMap::from([("content-type".to_owned(), "text/event-stream".to_owned())]),
+            body: sse_text_reply("vtx_inband_ok", "Recovered after UNAVAILABLE").into_bytes(),
+            final_url: "https://aiplatform.googleapis.com".to_owned(),
+            redirect_count: 0,
+        }),
+    ]));
+    let in_band_provider = VertexGeminiProvider::new(
+        mock_config().with_retry_policy(fast_policy),
+        in_band_broker.clone(),
+    )
+    .unwrap();
+    let (tx_ib, _rx_ib) = mpsc::channel(16);
+    let ib_res = in_band_provider
+        .stream_turn_typed(user_text_plan("inband"), tx_ib)
+        .await
+        .expect("in-band UNAVAILABLE must retry");
+    assert_eq!(in_band_broker.attempts(), 2);
+    assert_eq!(ib_res.response_id.as_deref(), Some("vtx_inband_ok"));
+
+    // 3. Empty STOP completion with thoughtsTokenCount > 0 (and candidatesTokenCount == 0)
+    //    still qualifies as a benign empty completion and retries cleanly.
+    let thoughts_empty = format!(
+        "data: {}\n\n",
+        json!({
+            "responseId": "vtx_thoughts_only_empty",
+            "candidates": [{
+                "content": { "role": "model", "parts": [] },
+                "finishReason": "STOP"
+            }],
+            "usageMetadata": {
+                "promptTokenCount": 20,
+                "candidatesTokenCount": 0,
+                "thoughtsTokenCount": 148,
+                "totalTokenCount": 168
+            }
+        })
+    );
+    let thoughts_broker = Arc::new(QueuedHttpBroker::new(vec![
+        Ok(HttpBrokerResponse {
+            status: 200,
+            headers: BTreeMap::from([("content-type".to_owned(), "text/event-stream".to_owned())]),
+            body: thoughts_empty.into_bytes(),
+            final_url: "https://aiplatform.googleapis.com".to_owned(),
+            redirect_count: 0,
+        }),
+        Ok(HttpBrokerResponse {
+            status: 200,
+            headers: BTreeMap::from([("content-type".to_owned(), "text/event-stream".to_owned())]),
+            body: sse_text_reply("vtx_after_thoughts_empty", "Visible answer").into_bytes(),
+            final_url: "https://aiplatform.googleapis.com".to_owned(),
+            redirect_count: 0,
+        }),
+    ]));
+    let thoughts_provider = VertexGeminiProvider::new(
+        mock_config().with_retry_policy(fast_policy),
+        thoughts_broker.clone(),
+    )
+    .unwrap();
+    let (tx_th, _rx_th) = mpsc::channel(16);
+    let th_res = thoughts_provider
+        .stream_turn_typed(user_text_plan("thoughts empty"), tx_th)
+        .await
+        .expect("thoughts-only empty completion must retry and recover");
+    assert_eq!(thoughts_broker.attempts(), 2);
+    assert_eq!(
+        th_res.response_id.as_deref(),
+        Some("vtx_after_thoughts_empty")
+    );
 }
