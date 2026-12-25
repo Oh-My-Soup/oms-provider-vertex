@@ -745,6 +745,43 @@ fn multimodal_image_budget_keeps_newest_images_within_20_mib_and_degrades_oldest
     );
 }
 
+#[test]
+fn an_image_that_does_not_fit_does_not_displace_smaller_older_images() {
+    let mib = 1024 * 1024;
+    let small = b"\x89PNG\r\n\x1a\nsmall".to_vec();
+    let middle = vec![0x44u8; 13 * mib];
+    let newest = vec![0x55u8; 12 * mib];
+    let small_ref = sha256_blob_ref(&small);
+    let middle_ref = sha256_blob_ref(&middle);
+    let newest_ref = sha256_blob_ref(&newest);
+
+    let mut resolver = InMemoryImagePayloadResolver::new();
+    resolver.insert(small_ref.clone(), small.clone());
+    resolver.insert(middle_ref.clone(), middle);
+    resolver.insert(newest_ref.clone(), newest);
+
+    let images = [&small_ref, &middle_ref, &newest_ref]
+        .map(|blob_ref| ContentBlock::ImageRef {
+            blob_ref: blob_ref.clone(),
+            media_type: "image/png".to_owned(),
+        })
+        .to_vec();
+    let encoded = encode_vertex_request_with_options(
+        &mock_config(),
+        &mk_plan(1, vec![mk_msg(1, None, 1, MessageRole::User, images)]),
+        &EncodeOptions::new().with_image_resolver(&resolver),
+    )
+    .unwrap();
+
+    let parts = &encoded.body["contents"][0]["parts"];
+    assert_eq!(parts[0]["inlineData"]["data"], json!(encode_base64(&small)));
+    assert_eq!(
+        parts[1],
+        json!({ "text": format!("[image_ref: image/png {middle_ref}]") })
+    );
+    assert!(parts[2]["inlineData"]["data"].is_string());
+}
+
 #[tokio::test]
 async fn model_request_options_encode_generation_config_and_service_tier_against_mock_server() {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");

@@ -516,6 +516,8 @@ pub fn model_family(model: &str) -> String {
         .to_owned()
 }
 
+// The errors of these checks name the field but not its value, because the value can contain a key.
+
 /// Strictly validate a Vertex `project_id` path segment fail-closed (RFC-0001 R19).
 ///
 /// Rejects empty values, path traversal (`..`), `/`, `\`, `?`, `#`, `&`, `%`, `@`,
@@ -527,23 +529,23 @@ pub fn validate_project_id(raw: &str) -> Result<&str, VertexError> {
         ));
     }
     if raw.chars().any(char::is_whitespace) {
-        return Err(VertexError::InvalidConfig(format!(
-            "project_id `{raw}` must not contain whitespace"
-        )));
+        return Err(VertexError::InvalidConfig(
+            "project_id must not contain whitespace".to_owned(),
+        ));
     }
     reject_forbidden_segment_patterns("project_id", raw)?;
     if !raw
         .bytes()
         .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':'))
     {
-        return Err(VertexError::InvalidConfig(format!(
-            "project_id `{raw}` contains invalid characters"
-        )));
+        return Err(VertexError::InvalidConfig(
+            "project_id contains invalid characters".to_owned(),
+        ));
     }
     if raw.starts_with('.') || raw.ends_with('.') {
-        return Err(VertexError::InvalidConfig(format!(
-            "project_id `{raw}` must not start or end with '.'"
-        )));
+        return Err(VertexError::InvalidConfig(
+            "project_id must not start or end with '.'".to_owned(),
+        ));
     }
     Ok(raw)
 }
@@ -556,23 +558,23 @@ pub fn validate_location_str(raw: &str) -> Result<&str, VertexError> {
         ));
     }
     if raw.chars().any(char::is_whitespace) {
-        return Err(VertexError::InvalidConfig(format!(
-            "location `{raw}` must not contain whitespace"
-        )));
+        return Err(VertexError::InvalidConfig(
+            "location must not contain whitespace".to_owned(),
+        ));
     }
     reject_forbidden_segment_patterns("location", raw)?;
     if !raw
         .bytes()
         .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
     {
-        return Err(VertexError::InvalidConfig(format!(
-            "location `{raw}` may only contain lowercase ASCII letters, digits, and '-'"
-        )));
+        return Err(VertexError::InvalidConfig(
+            "location may only contain lowercase ASCII letters, digits, and '-'".to_owned(),
+        ));
     }
     if raw.starts_with('-') || raw.ends_with('-') {
-        return Err(VertexError::InvalidConfig(format!(
-            "location `{raw}` must not start or end with '-'"
-        )));
+        return Err(VertexError::InvalidConfig(
+            "location must not start or end with '-'".to_owned(),
+        ));
     }
     Ok(raw)
 }
@@ -585,18 +587,18 @@ pub fn validate_publisher(raw: &str) -> Result<&str, VertexError> {
         ));
     }
     if raw.chars().any(char::is_whitespace) {
-        return Err(VertexError::InvalidConfig(format!(
-            "publisher `{raw}` must not contain whitespace"
-        )));
+        return Err(VertexError::InvalidConfig(
+            "publisher must not contain whitespace".to_owned(),
+        ));
     }
     reject_forbidden_segment_patterns("publisher", raw)?;
     if !raw
         .bytes()
         .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
     {
-        return Err(VertexError::InvalidConfig(format!(
-            "publisher `{raw}` contains invalid characters"
-        )));
+        return Err(VertexError::InvalidConfig(
+            "publisher contains invalid characters".to_owned(),
+        ));
     }
     Ok(raw)
 }
@@ -612,23 +614,23 @@ pub fn validate_model_id(raw: &str) -> Result<&str, VertexError> {
         ));
     }
     if raw.chars().any(char::is_whitespace) {
-        return Err(VertexError::InvalidConfig(format!(
-            "model_id `{raw}` must not contain whitespace"
-        )));
+        return Err(VertexError::InvalidConfig(
+            "model_id must not contain whitespace".to_owned(),
+        ));
     }
     reject_forbidden_segment_patterns("model_id", raw)?;
     if raw.starts_with('.') || raw.ends_with('.') {
-        return Err(VertexError::InvalidConfig(format!(
-            "model_id `{raw}` must not start or end with '.'"
-        )));
+        return Err(VertexError::InvalidConfig(
+            "model_id must not start or end with '.'".to_owned(),
+        ));
     }
     if !raw
         .bytes()
         .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'@'))
     {
-        return Err(VertexError::InvalidConfig(format!(
-            "model_id `{raw}` contains invalid characters"
-        )));
+        return Err(VertexError::InvalidConfig(
+            "model_id contains invalid characters".to_owned(),
+        ));
     }
     Ok(raw)
 }
@@ -640,9 +642,9 @@ fn validate_api_version(raw: &str) -> Result<&str, VertexError> {
         ));
     }
     if !raw.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
-        return Err(VertexError::InvalidConfig(format!(
-            "api_version `{raw}` must be alphanumeric (e.g. `v1` or `v1beta1`)"
-        )));
+        return Err(VertexError::InvalidConfig(
+            "api_version must be alphanumeric (e.g. `v1` or `v1beta1`)".to_owned(),
+        ));
     }
     Ok(raw)
 }
@@ -660,7 +662,7 @@ fn reject_forbidden_segment_patterns(field: &str, raw: &str) -> Result<(), Verte
         || lower.contains("key=")
     {
         return Err(VertexError::InvalidConfig(format!(
-            "{field} `{raw}` contains forbidden path/query/traversal characters"
+            "{field} contains forbidden path/query/traversal characters"
         )));
     }
     Ok(())

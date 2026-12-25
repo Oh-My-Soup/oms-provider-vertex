@@ -1428,3 +1428,26 @@ async fn http_status_and_in_band_errors_convert_to_provider_rejected_for_fallbac
         "expected context_overflow=true ProviderRejected(400) for in-band error, got {err_inband_overflow:?}"
     );
 }
+
+#[test]
+fn in_band_error_names_have_the_http_status_of_the_google_api() {
+    for (code, expected) in [
+        ("FAILED_PRECONDITION", 400),
+        ("OUT_OF_RANGE", 400),
+        ("ABORTED", 409),
+        ("ALREADY_EXISTS", 409),
+        ("CANCELLED", 499),
+        ("UNIMPLEMENTED", 501),
+        ("INTERNAL", 500),
+    ] {
+        let error = SdkError::from(VertexError::ProviderResponseFailed {
+            code: Some(code.to_owned()),
+            message: "refused".to_owned(),
+            retry_after: None,
+        });
+        assert!(
+            matches!(error, SdkError::ProviderRejected { status, .. } if status == expected),
+            "{code}: {error:?}"
+        );
+    }
+}

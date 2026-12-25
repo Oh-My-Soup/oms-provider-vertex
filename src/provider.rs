@@ -14,7 +14,7 @@ use oms_provider_support::{
     EventGate, ImagePayloadResolver, PendingTurnCommit, PreDeltaAttemptOutcome, PreDeltaRetryError,
     ProjectionOutline, ResponseBody, RetryPolicy, RetryableHttpOutcome, TokioRetrySleeper,
     TurnAckTracker, classify_http_response, classify_turn_completion, estimate_plan_tokens,
-    is_retryable_http_status, is_retryable_sdk_error, run_pre_delta_turn,
+    is_retryable_http_status, is_retryable_sdk_error, parse_error_json, run_pre_delta_turn,
 };
 use oms_sdk::{CancelSignal, HttpCredentialBroker, Provider, SdkError};
 use tokio::sync::mpsc;
@@ -546,8 +546,7 @@ pub(crate) fn is_retryable_vertex_error_code(code: Option<&str>) -> bool {
 }
 
 fn parse_google_retry_delay(body_bytes: &[u8]) -> Option<Duration> {
-    let parsed: serde_json::Value = serde_json::from_slice(body_bytes).ok()?;
-    parse_google_retry_delay_value(&parsed)
+    parse_google_retry_delay_value(&parse_error_json(body_bytes)?)
 }
 
 pub(crate) fn parse_google_retry_delay_value(parsed: &serde_json::Value) -> Option<Duration> {

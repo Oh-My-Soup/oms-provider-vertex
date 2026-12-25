@@ -200,11 +200,14 @@ fn vertex_error_code_status(code: Option<&str>) -> u16 {
         return status;
     }
     match raw.to_ascii_uppercase().as_str() {
-        "INVALID_ARGUMENT" => 400,
+        "INVALID_ARGUMENT" | "FAILED_PRECONDITION" | "OUT_OF_RANGE" => 400,
         "UNAUTHENTICATED" => 401,
         "PERMISSION_DENIED" => 403,
         "NOT_FOUND" => 404,
+        "ABORTED" | "ALREADY_EXISTS" => 409,
         "RESOURCE_EXHAUSTED" => 429,
+        "CANCELLED" => 499,
+        "UNIMPLEMENTED" => 501,
         "UNAVAILABLE" | "OVERLOADED" => 503,
         "DEADLINE_EXCEEDED" => 504,
         _ => 500,

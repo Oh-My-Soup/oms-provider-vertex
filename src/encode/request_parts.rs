@@ -10,7 +10,7 @@ use oms_contracts::{
 };
 use oms_provider_support::{
     AllowedImageMime, ImageEncodeError, ImagePayloadResolver, MAX_INLINE_IMAGE_BYTES,
-    resolve_and_encode_image_ref,
+    resolve_and_encode_image_ref_with_limit,
 };
 use serde_json::{Map, Value, json};
 
@@ -21,8 +21,9 @@ pub const MAX_VERTEX_STOP_SEQUENCES: usize = 5;
 
 /// Total raw byte budget across all inline `inlineData` images in a single Vertex request (`CS-37`).
 ///
-/// Images are budgeted newest-first; once this cap is reached, older images degrade cleanly to
-/// `[image_ref: <mime> <blob_ref>]` placeholder text.
+/// Images are budgeted newest-first. An image that does not fit into the rest of the budget
+/// degrades cleanly to `[image_ref: <mime> <blob_ref>]` placeholder text, and smaller older images
+/// are still sent.
 pub const MAX_TOTAL_INLINE_IMAGE_BYTES: usize = MAX_INLINE_IMAGE_BYTES;
 
 /// Result of resolving one [`ContentBlock::ImageRef`] slot for wire encoding.
@@ -70,10 +71,9 @@ impl RequestImagePlan {
     /// - When `image_resolver` is `Some`:
     ///   - Fails closed on non-content-addressed `BlobRef`s and SHA-256 digest mismatches.
     ///   - Degrades unsupported/disallowed MIME types (including `image/gif` and legacy
-    ///     `application/octet-stream`), empty payloads, missing/evicted blobs, single images
-    ///     larger than [`MAX_INLINE_IMAGE_BYTES`], and older images beyond
-    ///     [`MAX_TOTAL_INLINE_IMAGE_BYTES`] to placeholder text so session history never bricks
-    ///     subsequent turns.
+    ///     `application/octet-stream`), empty payloads, missing/evicted blobs, and images that do
+    ///     not fit into the rest of [`MAX_TOTAL_INLINE_IMAGE_BYTES`] to placeholder text so session
+    ///     history never bricks subsequent turns.
     pub(super) fn resolve(
         messages: &[CanonicalMessage],
         msg_start_idx: usize,
@@ -134,17 +134,11 @@ impl RequestImagePlan {
         }
 
         let mut encoded_slots = HashMap::with_capacity(slots.len());
-        let mut used_bytes: usize = 0;
-        let mut budget_exhausted = false;
+        let mut remaining_bytes = MAX_TOTAL_INLINE_IMAGE_BYTES;
 
+        // The resolver gets the rest of the budget as its limit, so an image that does not fit is
+        // neither read nor encoded, and takes nothing from older images.
         for (key, blob_ref, media_type) in slots.into_iter().rev() {
-            if budget_exhausted {
-                encoded_slots.insert(
-                    key,
-                    ResolvedImagePart::Placeholder(image_placeholder_text(blob_ref, media_type)),
-                );
-                continue;
-            }
             let Ok(parsed_mime) = AllowedImageMime::parse(media_type) else {
                 encoded_slots.insert(
                     key,
@@ -160,24 +154,18 @@ impl RequestImagePlan {
                 continue;
             }
 
-            match resolve_and_encode_image_ref(blob_ref, media_type, resolver, None) {
+            match resolve_and_encode_image_ref_with_limit(
+                blob_ref,
+                media_type,
+                resolver,
+                remaining_bytes,
+                None,
+            ) {
                 Ok(encoded) => {
-                    if let Some(next_total) = used_bytes.checked_add(encoded.raw_byte_len()) {
-                        if next_total <= MAX_TOTAL_INLINE_IMAGE_BYTES {
-                            used_bytes = next_total;
-                            encoded_slots.insert(
-                                key,
-                                ResolvedImagePart::Inline(encoded.to_google_inline_data_block()),
-                            );
-                            continue;
-                        }
-                    }
-                    budget_exhausted = true;
+                    remaining_bytes = remaining_bytes.saturating_sub(encoded.raw_byte_len());
                     encoded_slots.insert(
                         key,
-                        ResolvedImagePart::Placeholder(image_placeholder_text(
-                            blob_ref, media_type,
-                        )),
+                        ResolvedImagePart::Inline(encoded.to_google_inline_data_block()),
                     );
                 }
                 Err(
