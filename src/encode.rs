@@ -562,22 +562,23 @@ fn encode_model_parts(
             push_signed_parts(&mut parts, record);
             logical_index += 1;
         }
-        let mut expanded = false;
-        if let Some(record) = signed.next_if(|record| record.part_index == logical_index) {
-            if signs_block(record, block) {
-                if !record.segments.is_empty() {
-                    push_signed_parts(&mut parts, record);
-                    expanded = true;
-                } else if let Some(fields) = part.as_object_mut() {
+
+        // A record at this position is used up even when its signature is not for this block.
+        let matched = signed
+            .next_if(|record| record.part_index == logical_index)
+            .filter(|record| signs_block(record, block));
+        match matched {
+            Some(record) if !record.segments.is_empty() => push_signed_parts(&mut parts, record),
+            Some(record) => {
+                if let Some(fields) = part.as_object_mut() {
                     fields.insert(
                         "thoughtSignature".to_owned(),
                         Value::String(record.thought_signature.clone()),
                     );
                 }
+                parts.push(part);
             }
-        }
-        if !expanded {
-            parts.push(part);
+            None => parts.push(part),
         }
         logical_index += 1;
     }

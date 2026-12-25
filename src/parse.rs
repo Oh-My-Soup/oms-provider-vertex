@@ -116,6 +116,32 @@ fn pieces_to_segments(pieces: &[TextPiece]) -> Vec<VertexSignedSegment> {
     }
 }
 
+/// Text and reasoning of a broken-off reply, without its signatures and calls.
+fn unsigned_content(parts: Vec<PartState>) -> Vec<ContentBlock> {
+    let mut content = Vec::new();
+    for part in parts {
+        match part {
+            PartState::Text { pieces } => {
+                let text = join_pieces(&pieces);
+                if !text.is_empty() {
+                    content.push(ContentBlock::Text { text });
+                }
+            }
+            PartState::Thought { pieces } => {
+                let text = join_pieces(&pieces);
+                if !text.is_empty() {
+                    content.push(ContentBlock::Reasoning {
+                        text,
+                        signature: None,
+                    });
+                }
+            }
+            PartState::FunctionCall { .. } => {}
+        }
+    }
+    content
+}
+
 #[derive(Debug, Default)]
 struct StreamAccumulator {
     acknowledged: bool,
@@ -493,27 +519,7 @@ async fn finalize_turn(
     // keeps arrived text and unsigned reasoning, but never proposes or executes tool calls
     // or produces replay attachments.
     if let Some(finish_reason) = aborted_finish_reason(acc.finish_reason.as_deref()) {
-        let mut assistant_content: Vec<ContentBlock> = Vec::new();
-        for part in acc.parts {
-            match part {
-                PartState::Text { pieces } => {
-                    let text = join_pieces(&pieces);
-                    if !text.is_empty() {
-                        assistant_content.push(ContentBlock::Text { text });
-                    }
-                }
-                PartState::Thought { pieces } => {
-                    let text = join_pieces(&pieces);
-                    if !text.is_empty() {
-                        assistant_content.push(ContentBlock::Reasoning {
-                            text,
-                            signature: None,
-                        });
-                    }
-                }
-                PartState::FunctionCall { .. } => {}
-            }
-        }
+        let assistant_content = unsigned_content(acc.parts);
 
         if has_usage {
             send_gate_event(gate, ProviderEvent::UsageUpdate(usage)).await?;
