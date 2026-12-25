@@ -300,6 +300,8 @@ async fn test_upstream_error_text_is_scrubbed_and_bounded() {
             provider_code: Some("UNAUTHENTICATED".to_owned()),
             body_excerpt: "Invalid token [REDACTED], key [REDACTED], Bearer [REDACTED]. Sign in."
                 .to_owned(),
+            retryable: false,
+            retry_after: None,
         }
     );
 
@@ -316,6 +318,8 @@ async fn test_upstream_error_text_is_scrubbed_and_bounded() {
             status: 403,
             provider_code: None,
             body_excerpt: "x-goog-api-key: [REDACTED] and api_key=[REDACTED]&mode=fast".to_owned(),
+            retryable: false,
+            retry_after: None,
         }
     );
 
@@ -346,12 +350,18 @@ async fn test_upstream_error_text_is_scrubbed_and_bounded() {
     let (result, _) =
         run_turn_against("200 OK", "text/event-stream", format!("data: {chunk}\n\n")).await;
     let err = result.unwrap_err();
-    let VertexError::ProviderResponseFailed { code, message } = err else {
+    let VertexError::ProviderResponseFailed {
+        code,
+        message,
+        retry_after,
+    } = err
+    else {
         panic!("expected ProviderResponseFailed, got {err:?}");
     };
     assert_eq!(code.as_deref(), Some("INTERNAL [REDACTED]"));
     assert!(message.starts_with("bad token [REDACTED] y"), "{message}");
     assert!(message.len() <= 515);
+    assert_eq!(retry_after, None);
 
     // Prompt block text.
     let chunk = json!({ "promptFeedback": {
@@ -780,11 +790,13 @@ async fn test_2_live_http_oauth_bearer_quota_project_and_thought_signature_repla
             req.headers.get("x-goog-user-project").map(String::as_str),
             Some("gcp-billing-quota-proj")
         );
+        // Priority pay-as-you-go is only supported on global/us/eu endpoints, so single-region
+        // `us-central1` omits `x-vertex-ai-llm-shared-request-type`.
         assert_eq!(
             req.headers
                 .get("x-vertex-ai-llm-shared-request-type")
                 .map(String::as_str),
-            Some("priority")
+            None
         );
     }
 
@@ -1918,6 +1930,8 @@ async fn json_and_error_bodies_are_read_to_the_end() {
                 status: 503,
                 provider_code: Some("UNAVAILABLE".to_owned()),
                 body_excerpt: "Try again".to_owned(),
+                retryable: true,
+                retry_after: None,
             }),
             "split at {split}"
         );

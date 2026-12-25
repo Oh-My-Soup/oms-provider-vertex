@@ -204,7 +204,12 @@ async fn ingest_chunk(
 
     if let Some(err_obj) = chunk.get("error").filter(|error| !error.is_null()) {
         let (code, message) = ERROR_FORMAT.read_error(Some(err_obj), "Google Vertex AI API error");
-        return Err(VertexError::ProviderResponseFailed { code, message });
+        let retry_after = crate::provider::parse_google_retry_delay_value(chunk);
+        return Err(VertexError::ProviderResponseFailed {
+            code,
+            message,
+            retry_after,
+        });
     }
 
     if let Some(resp_id) = chunk

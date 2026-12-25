@@ -1,6 +1,6 @@
 //! Error definitions for `oms-provider-vertex` (RFC-0001 v5 §4.4 Slot 1, B4, B5, R19).
 
-use std::fmt;
+use std::{fmt, time::Duration};
 
 use oms_contracts::{ContractError, LogicalCallId};
 use oms_provider_support::{
@@ -80,6 +80,8 @@ pub enum VertexError {
         status: u16,
         provider_code: Option<String>,
         body_excerpt: String,
+        retryable: bool,
+        retry_after: Option<Duration>,
     },
 
     /// Provider emitted an explicit in-band JSON `error` payload.
@@ -87,6 +89,7 @@ pub enum VertexError {
     ProviderResponseFailed {
         code: Option<String>,
         message: String,
+        retry_after: Option<Duration>,
     },
 
     /// Response body or SSE stream was syntactically or semantically malformed.
@@ -153,6 +156,38 @@ impl From<VertexError> for SdkError {
             VertexError::Contract(contract_err) => Self::Contract(contract_err),
             VertexError::InvalidConfig(msg) => Self::InvalidArgument(msg),
             VertexError::Auth(msg) => Self::CapabilityDenied(msg),
+            VertexError::HttpStatus {
+                status,
+                retryable,
+                retry_after,
+                ref body_excerpt,
+                ..
+            } => {
+                let context_overflow = status == 400 && is_vertex_context_overflow(body_excerpt);
+                Self::ProviderRejected {
+                    status,
+                    retryable,
+                    retry_after,
+                    context_overflow,
+                    message: err.to_string(),
+                }
+            }
+            VertexError::ProviderResponseFailed {
+                ref code,
+                ref message,
+                retry_after,
+            } => {
+                let status = vertex_error_code_status(code.as_deref());
+                let retryable = crate::provider::is_retryable_vertex_error_code(code.as_deref());
+                let context_overflow = status == 400 && is_vertex_context_overflow(message);
+                Self::ProviderRejected {
+                    status,
+                    retryable,
+                    retry_after,
+                    context_overflow,
+                    message: err.to_string(),
+                }
+            }
             VertexError::ImageEncode(img_err) => match img_err {
                 ImageEncodeError::DigestMismatch(_) => Self::Internal(img_err.to_string()),
                 ImageEncodeError::MissingPayload { .. } => Self::NotFound(img_err.to_string()),
@@ -166,7 +201,42 @@ impl From<VertexError> for SdkError {
             VertexError::StreamReceiverClosed => {
                 Self::Cancelled("provider event receiver dropped".to_owned())
             }
-            other => Self::Internal(other.to_string()),
+            VertexError::MalformedNativeCorrelation { .. }
+            | VertexError::IdOverflow(_)
+            | VertexError::ThinkingLoopDetected { .. }
+            | VertexError::MalformedResponse(_)
+            | VertexError::ReplayIntegrityError(_)
+            | VertexError::UnresolvedContribution(_)
+            | VertexError::Json(_) => Self::Internal(err.to_string()),
         }
     }
+}
+
+fn vertex_error_code_status(code: Option<&str>) -> u16 {
+    let Some(raw) = code.map(str::trim).filter(|text| !text.is_empty()) else {
+        return 500;
+    };
+    if let Ok(status) = raw.parse::<u16>() {
+        return status;
+    }
+    match raw.to_ascii_uppercase().as_str() {
+        "INVALID_ARGUMENT" => 400,
+        "UNAUTHENTICATED" => 401,
+        "PERMISSION_DENIED" => 403,
+        "NOT_FOUND" => 404,
+        "RESOURCE_EXHAUSTED" => 429,
+        "UNAVAILABLE" | "OVERLOADED" => 503,
+        "DEADLINE_EXCEEDED" => 504,
+        _ => 500,
+    }
+}
+
+fn is_vertex_context_overflow(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("exceeds the maximum number of tokens")
+        || lower.contains("input token count")
+        || lower.contains("token count exceeds")
+        || lower.contains("too many tokens")
+        || lower.contains("context length")
+        || lower.contains("context window")
 }

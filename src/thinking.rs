@@ -9,9 +9,13 @@ use oms_contracts::{
     CacheRetention, EffortPolicy, ModelRequestOptions, ServiceTier, ThinkingEffort,
 };
 
-use crate::config::{
-    VertexGeminiConfig, VertexLocation, VertexServiceTier, VertexThinkingConfig,
-    VertexThinkingLevel,
+use crate::{
+    config::{
+        VertexGeminiConfig, VertexLocation, VertexServiceTier, VertexThinkingConfig,
+        VertexThinkingLevel,
+    },
+    model_rules::model_supports_flex_tier,
+    provider::MAX_VERTEX_FLEX_REQUEST_BYTES,
 };
 
 /// Gemini 2.5 `thinkingBudget` token count disabling thinking (`0`).
@@ -292,17 +296,39 @@ pub const fn map_vertex_service_tier_header(
 /// Map per-request [`ServiceTier`] and fallback [`VertexServiceTier`] onto Vertex AI's
 /// `x-vertex-ai-llm-shared-request-type` HTTP header value for `location`.
 ///
-/// Vertex Flex pay-as-you-go (`"flex"`) is only supported on [`VertexLocation::Global`], so
-/// `"flex"` is omitted on regional endpoints.
-pub const fn map_vertex_service_tier_header_for_location(
+/// - Vertex Flex pay-as-you-go (`"flex"`) is only supported on [`VertexLocation::Global`].
+/// - Vertex Priority pay-as-you-go (`"priority"`) is only supported on `global`, `us`, or `eu`.
+pub fn map_vertex_service_tier_header_for_location(
     options_tier: ServiceTier,
     config_tier: Option<VertexServiceTier>,
     location: &VertexLocation,
 ) -> Option<&'static str> {
     match effective_vertex_service_tier(options_tier, config_tier) {
-        Some(VertexServiceTier::Flex) if !matches!(location, VertexLocation::Global) => None,
+        Some(VertexServiceTier::Flex) if !location.supports_flex_tier() => None,
+        Some(VertexServiceTier::Priority) if !location.supports_priority_tier() => None,
         Some(tier) => tier.as_wire_str(),
         None => None,
+    }
+}
+
+/// Map per-request [`ServiceTier`] and fallback [`VertexServiceTier`] onto Vertex AI's
+/// `x-vertex-ai-llm-shared-request-type` HTTP header value, enforcing location, model, and
+/// 20 MB Flex body limits (`CS-85`).
+pub(crate) fn map_vertex_service_tier_header_for_request(
+    options_tier: ServiceTier,
+    config_tier: Option<VertexServiceTier>,
+    location: &VertexLocation,
+    model: &str,
+    body_bytes_len: usize,
+) -> Option<&'static str> {
+    match map_vertex_service_tier_header_for_location(options_tier, config_tier, location) {
+        Some("flex")
+            if !model_supports_flex_tier(model)
+                || body_bytes_len > MAX_VERTEX_FLEX_REQUEST_BYTES =>
+        {
+            None
+        }
+        other => other,
     }
 }
 

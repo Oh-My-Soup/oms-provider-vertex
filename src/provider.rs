@@ -35,8 +35,11 @@ use crate::{
         parse_vertex_body_with_gate,
     },
     replay::{InMemoryReplayPayloadStore, ReplayPayloadStore},
-    thinking::map_vertex_service_tier_header_for_location,
+    thinking::map_vertex_service_tier_header_for_request,
 };
+
+/// Maximum serialized HTTP request body size (20 MB) allowed by Vertex AI Flex pay-as-you-go.
+pub const MAX_VERTEX_FLEX_REQUEST_BYTES: usize = 20_000_000;
 
 /// Google Vertex AI Gemini streaming provider (OMS v2 Slot 1).
 ///
@@ -191,9 +194,12 @@ impl VertexGeminiProvider {
     /// Build the brokered [`HttpBrokerRequest`] applying additive [`ModelRequestOptions`]
     /// (such as [`oms_contracts::ServiceTier`] mapped onto `x-vertex-ai-llm-shared-request-type`).
     ///
-    /// Vertex Flex pay-as-you-go (`"flex"`) is only documented for the `global` endpoint, so
-    /// [`crate::VertexServiceTier::Flex`] is emitted only when [`VertexGeminiConfig::location`] is
-    /// [`crate::VertexLocation::Global`].
+    /// - Vertex Flex pay-as-you-go (`"flex"`) is emitted only when
+    ///   [`VertexGeminiConfig::location`] is `global`, the effective model supports Flex
+    ///   ([`crate::model_supports_flex_tier`]), and `encoded.body_bytes.len()` does not exceed
+    ///   [`MAX_VERTEX_FLEX_REQUEST_BYTES`] (20 MB).
+    /// - Vertex Priority pay-as-you-go (`"priority"`) is emitted only when
+    ///   [`VertexGeminiConfig::location`] is `global`, `us`, or `eu`.
     ///
     /// Note on [`oms_contracts::CacheRetention`]: Vertex AI `generateContent` uses caller-owned
     /// `cachedContent` resource names (via [`VertexGeminiConfig::cached_content`]) plus automatic
@@ -223,10 +229,14 @@ impl VertexGeminiProvider {
             );
         }
 
-        if let Some(tier_header) = map_vertex_service_tier_header_for_location(
+        let target_model =
+            model_from_endpoint_url(&encoded.endpoint_url).unwrap_or(self.config.model.as_str());
+        if let Some(tier_header) = map_vertex_service_tier_header_for_request(
             options.service_tier,
             self.config.service_tier,
             &self.config.location,
+            target_model,
+            encoded.body_bytes.len(),
         ) {
             headers.insert(
                 "x-vertex-ai-llm-shared-request-type".to_owned(),
@@ -379,15 +389,17 @@ impl VertexGeminiProvider {
             let body = ResponseBody::new(response);
             let error_body = body.read_error_body().await;
             let (provider_code, body_excerpt) = ERROR_FORMAT.read_http_error(&error_body);
-            let err = VertexError::HttpStatus {
-                status,
-                provider_code,
-                body_excerpt,
-            };
             return match classification {
                 RetryableHttpOutcome::Retryable { retry_after, .. } => {
                     let effective_retry_after =
                         retry_after.or_else(|| parse_google_retry_delay(&error_body));
+                    let err = VertexError::HttpStatus {
+                        status,
+                        provider_code,
+                        body_excerpt,
+                        retryable: true,
+                        retry_after: effective_retry_after,
+                    };
                     PreDeltaAttemptOutcome::RetryableError {
                         error: err,
                         emitted_any_delta: false,
@@ -395,6 +407,13 @@ impl VertexGeminiProvider {
                     }
                 }
                 RetryableHttpOutcome::NonRetryable { .. } | RetryableHttpOutcome::Success => {
+                    let err = VertexError::HttpStatus {
+                        status,
+                        provider_code,
+                        body_excerpt,
+                        retryable: false,
+                        retry_after: None,
+                    };
                     PreDeltaAttemptOutcome::FatalError(err)
                 }
             };
@@ -484,6 +503,13 @@ impl VertexGeminiProvider {
     }
 }
 
+fn model_from_endpoint_url(endpoint_url: &str) -> Option<&str> {
+    let (_, tail) = endpoint_url.rsplit_once("/models/")?;
+    let (model, _) = tail.split_once(':')?;
+    let trimmed = model.trim();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
 fn classify_transport_error(
     sdk_err: SdkError,
     emitted_any_delta: bool,
@@ -508,12 +534,17 @@ fn classify_parse_error(
     emitted_any_delta: bool,
 ) -> PreDeltaAttemptOutcome<PendingTurnCommit, VertexError> {
     if !emitted_any_delta {
-        if let VertexError::ProviderResponseFailed { ref code, .. } = err {
+        if let VertexError::ProviderResponseFailed {
+            ref code,
+            retry_after,
+            ..
+        } = err
+        {
             if is_retryable_vertex_error_code(code.as_deref()) {
                 return PreDeltaAttemptOutcome::RetryableError {
                     error: err,
                     emitted_any_delta: false,
-                    retry_after: None,
+                    retry_after,
                 };
             }
         }
@@ -521,7 +552,7 @@ fn classify_parse_error(
     PreDeltaAttemptOutcome::FatalError(err)
 }
 
-fn is_retryable_vertex_error_code(code: Option<&str>) -> bool {
+pub(crate) fn is_retryable_vertex_error_code(code: Option<&str>) -> bool {
     let Some(raw) = code.map(str::trim).filter(|text| !text.is_empty()) else {
         return false;
     };
@@ -536,6 +567,10 @@ fn is_retryable_vertex_error_code(code: Option<&str>) -> bool {
 
 fn parse_google_retry_delay(body_bytes: &[u8]) -> Option<Duration> {
     let parsed: serde_json::Value = serde_json::from_slice(body_bytes).ok()?;
+    parse_google_retry_delay_value(&parsed)
+}
+
+pub(crate) fn parse_google_retry_delay_value(parsed: &serde_json::Value) -> Option<Duration> {
     let details = parsed.pointer("/error/details")?.as_array()?;
     for detail in details {
         let is_retry_info = detail

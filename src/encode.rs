@@ -16,7 +16,10 @@
 
 mod request_parts;
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    convert::Infallible,
+};
 
 use oms_contracts::{
     CanonicalMessage, ContentBlock, ContentDigest, ExecutionOwner, LogicalCallId, MessageRole,
@@ -34,11 +37,11 @@ use oms_provider_support::{
 pub use oms_sdk::{ContributionResolver, InMemoryContributionResolver};
 use serde_json::{Map, Value, json};
 
-pub use self::request_parts::{MAX_TOTAL_INLINE_IMAGE_BYTES, MAX_VERTEX_STOP_SEQUENCES};
 use self::request_parts::{
-    RequestImagePlan, ResolvedImagePart, build_generation_config, encode_tool_outcome_parts,
-    image_placeholder_text,
+    ImageSlotKey, RequestImagePlan, ResolvedImagePart, build_generation_config,
+    encode_tool_outcome_parts, image_placeholder_text,
 };
+pub use self::request_parts::{MAX_TOTAL_INLINE_IMAGE_BYTES, MAX_VERTEX_STOP_SEQUENCES};
 use crate::{
     config::{PROVIDER_MODULE_ID, VertexGeminiConfig, resolve_vertex_endpoint},
     error::{MalformedCorrelationKind, VertexError},
@@ -166,11 +169,14 @@ pub fn encode_tool_outcome(outcome: &ToolOutcome) -> Value {
     encode_tool_outcome_parts(
         outcome,
         |_, blob_ref, media_type| {
-            ResolvedImagePart::Placeholder(image_placeholder_text(blob_ref, media_type))
+            Ok::<_, Infallible>(ResolvedImagePart::Placeholder(image_placeholder_text(
+                blob_ref, media_type,
+            )))
         },
         None,
     )
-    .0
+    .unwrap_or_else(|never| match never {})
+    .response
 }
 
 /// Convenience wrapper around [`encode_vertex_request_with_options`].
@@ -267,7 +273,7 @@ pub fn encode_vertex_request_with_options(
     }
 
     let supports_fn_resp_parts = model_supports_function_response_parts(model);
-    let image_plan =
+    let mut image_plan =
         RequestImagePlan::resolve(&plan.messages, msg_start_idx, options.image_resolver)?;
 
     let mut contents: Vec<Value> = Vec::new();
@@ -302,7 +308,15 @@ pub fn encode_vertex_request_with_options(
                         } => {
                             parts.push(
                                 image_plan
-                                    .get((idx, block_idx, None), blob_ref, media_type)
+                                    .take(
+                                        ImageSlotKey {
+                                            message: idx,
+                                            block: block_idx,
+                                            tool_result_part: None,
+                                        },
+                                        blob_ref,
+                                        media_type,
+                                    )?
                                     .into_content_part(),
                             );
                         }
@@ -334,7 +348,7 @@ pub fn encode_vertex_request_with_options(
                         &call_meta_by_logical,
                         &resolved_replay.correlations_by_logical,
                         &expected_call_order,
-                        &image_plan,
+                        &mut image_plan,
                         supports_fn_resp_parts,
                     )?;
                     if !encoded_responses.function_response_parts.is_empty() {
@@ -400,7 +414,7 @@ pub fn encode_vertex_request_with_options(
                     &call_meta_by_logical,
                     &resolved_replay.correlations_by_logical,
                     &expected_call_order,
-                    &image_plan,
+                    &mut image_plan,
                     supports_fn_resp_parts,
                 )?;
                 if !encoded_responses.function_response_parts.is_empty() {
@@ -816,7 +830,7 @@ fn encode_ordered_function_responses(
     call_meta_by_logical: &HashMap<LogicalCallId, (String, Option<ProviderCallId>)>,
     correlations_by_logical: &HashMap<LogicalCallId, VertexCallCorrelation>,
     expected_call_order: &[(LogicalCallId, Option<ProviderCallId>, String)],
-    image_plan: &RequestImagePlan,
+    image_plan: &mut RequestImagePlan,
     supports_function_response_parts: bool,
 ) -> Result<EncodedFunctionResponses, VertexError> {
     let mut resolved: Vec<ResolvedToolResponse<'_>> = Vec::with_capacity(results.len());
@@ -888,29 +902,36 @@ fn encode_ordered_function_responses(
         }
         let label_counter =
             (!supports_function_response_parts).then_some(&mut legacy_image_counter);
-        let (response_obj, inline_images) = encode_tool_outcome_parts(
+        let encoded_outcome = encode_tool_outcome_parts(
             &item.result.outcome,
             |sub_idx, blob_ref, media_type| {
-                image_plan.get(
-                    (item.msg_idx, item.block_idx, Some(sub_idx)),
+                image_plan.take(
+                    ImageSlotKey {
+                        message: item.msg_idx,
+                        block: item.block_idx,
+                        tool_result_part: Some(sub_idx),
+                    },
                     blob_ref,
                     media_type,
                 )
             },
             label_counter,
-        );
+        )?;
         let mut fr = Map::new();
         fr.insert("name".to_owned(), Value::String(item.tool_name));
-        fr.insert("response".to_owned(), response_obj);
+        fr.insert("response".to_owned(), encoded_outcome.response);
         if let Some(id) = item.native_id {
             fr.insert("id".to_owned(), Value::String(id));
         }
-        if supports_function_response_parts && !inline_images.is_empty() {
-            let nested_parts: Vec<Value> =
-                inline_images.into_iter().map(|(_, part)| part).collect();
+        if supports_function_response_parts && !encoded_outcome.inline_images.is_empty() {
+            let nested_parts: Vec<Value> = encoded_outcome
+                .inline_images
+                .into_iter()
+                .map(|(_, part)| part)
+                .collect();
             fr.insert("parts".to_owned(), Value::Array(nested_parts));
         } else {
-            for (label, image_part) in inline_images {
+            for (label, image_part) in encoded_outcome.inline_images {
                 if let Some(label_text) = label {
                     followup_image_parts.push(json!({ "text": label_text }));
                 }

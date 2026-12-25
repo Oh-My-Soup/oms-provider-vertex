@@ -32,13 +32,15 @@
 //! - **Native Multimodal `ImageRef` Wire Encoding**: Resolves [`oms_contracts::ContentBlock::ImageRef`]
 //!   via [`ImagePayloadResolver`] into Vertex Gemini `{"inlineData": {"mimeType": ..., "data": ...}}`
 //!   parts within a 20 MiB per-request byte budget (newest first), degrading unavailable, oversized,
-//!   `image/gif`, or unconfigured-resolver references cleanly to `[image_ref: ...]` placeholder text
-//!   while keeping MIME/empty/non-content-addressed/digest checks fail-closed.
+//!   empty, unsupported-MIME (including `image/gif`), or unconfigured-resolver references cleanly to
+//!   `[image_ref: ...]` placeholder text while failing closed on non-content-addressed `BlobRef`s
+//!   and SHA-256 digest mismatches.
 //! - **Per-Request [`oms_contracts::ModelRequestOptions`] Support**: Implements
 //!   [`oms_sdk::Provider::stream_turn_with_options`] mapping [`oms_contracts::SamplingParams`] into
 //!   `generationConfig` (`temperature`, `topP`, `topK`, `maxOutputTokens`, `stopSequences` up to 5)
-//!   and [`oms_contracts::ServiceTier`] onto `x-vertex-ai-llm-shared-request-type` (`flex` on
-//!   `VertexLocation::Global` only).
+//!   and [`oms_contracts::ServiceTier`] onto `x-vertex-ai-llm-shared-request-type` (`priority` on
+//!   `global`/`us`/`eu` locations; `flex` on `VertexLocation::Global` for Flex-supported models
+//!   with request bodies up to 20 MB).
 //! - **Zero-SDK Native GCP Auth Chain (`auth.rs`)**: Resolves GCP `OAuth2`
 //!   bearer tokens across a 5-tier precedence chain (`GOOGLE_OAUTH_ACCESS_TOKEN`,
 //!   `GOOGLE_APPLICATION_CREDENTIALS` pure-Rust RS256 JWT exchange with `rsa`/`pkcs8`/`sha2`,
@@ -98,7 +100,7 @@ pub use encode::{
 };
 pub use error::{MalformedCorrelationKind, VertexError};
 pub use model_rules::{
-    MODEL_RULES, VertexModelCapabilities, model_capabilities,
+    MODEL_RULES, VertexModelCapabilities, model_capabilities, model_supports_flex_tier,
     model_supports_function_response_parts,
 };
 pub use oms_contracts::{EffortPolicy, ProviderEvent as ProviderStreamEvent, ThinkingEffort};
@@ -111,7 +113,7 @@ pub use parse::{
     parse_vertex_body_with_hooks, parse_vertex_chunks, parse_vertex_chunks_with_hooks,
     parse_vertex_stream, parse_vertex_stream_with_hooks,
 };
-pub use provider::VertexGeminiProvider;
+pub use provider::{MAX_VERTEX_FLEX_REQUEST_BYTES, VertexGeminiProvider};
 pub use replay::{
     InMemoryReplayPayloadStore, ReplayPayloadStore, VertexCallCorrelation,
     VertexCorrelationPayload, VertexSignedBlocksPayload, VertexSignedPartKind,
