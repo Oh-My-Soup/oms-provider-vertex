@@ -2,8 +2,8 @@
 //! verbatim `thoughtSignature` capture, safety/recitation/prohibited-content isolation,
 //! `usageMetadata` extraction, and RFC-0001 B4 explicit/positional function-call correlation.
 
-mod event_gate;
 mod finish;
+mod stream;
 
 use std::collections::HashMap;
 
@@ -14,15 +14,16 @@ use oms_contracts::{
     ToolCallSpec, TurnId,
 };
 pub use oms_provider_support::is_sse_response;
-use oms_provider_support::{SseDecoder, SseUtf8Error, scrub_error_label, scrub_error_message};
+use oms_provider_support::{EventGate, scrub_error_label, scrub_error_message};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-pub(crate) use self::event_gate::{EventSink, PreDeltaEventGate, send_direct};
 use self::finish::{
     aborted_finish_reason, determine_finish_reason, is_malformed_finish_reason,
     is_safety_or_refusal_finish_reason, parse_usage_metadata,
 };
+pub(crate) use self::stream::StreamFinishError;
+pub use self::stream::{VertexSseParser, parse_vertex_chunks, parse_vertex_stream};
 use crate::{
     config::{LogicalCallIdAllocator, PROVIDER_MODULE_ID},
     error::{ERROR_FORMAT, MalformedCorrelationKind, VertexError},
@@ -135,154 +136,12 @@ impl StreamAccumulator {
     }
 }
 
-/// Incremental byte-buffered SSE parser for Vertex AI Gemini `streamGenerateContent?alt=sse`.
-///
-/// Buffers raw network bytes up to line ending boundaries before decoding UTF-8,
-/// guaranteeing lossless decoding even when multi-byte UTF-8 characters are split right
-/// across consecutive network frames or SSE chunks.
-#[derive(Debug, Default)]
-pub struct VertexSseParser {
-    decoder: SseDecoder,
-    acc: StreamAccumulator,
-    done: bool,
-}
-
-impl VertexSseParser {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Feed an arbitrary raw byte chunk into the parser.
-    ///
-    /// Returns `Ok(true)` once `[DONE]` has been observed.
-    pub async fn push_chunk(
-        &mut self,
-        chunk: &[u8],
-        ctx: &ParseContext,
-        id_alloc: &LogicalCallIdAllocator,
-        event_tx: &mpsc::Sender<ProviderEvent>,
-    ) -> Result<bool, VertexError> {
-        let mut sink = EventSink::Direct(event_tx);
-        self.push_chunk_with_sink(chunk, ctx, id_alloc, &mut sink)
-            .await
-    }
-
-    pub(crate) async fn push_chunk_with_sink(
-        &mut self,
-        chunk: &[u8],
-        ctx: &ParseContext,
-        id_alloc: &LogicalCallIdAllocator,
-        sink: &mut EventSink<'_>,
-    ) -> Result<bool, VertexError> {
-        if self.done || chunk.is_empty() {
-            return Ok(self.done);
-        }
-
-        self.decoder.push(chunk);
-        while let Some(frame) = self.decoder.next_frame().map_err(sse_utf8_error)? {
-            if process_sse_data(&frame.data, &mut self.acc, ctx, id_alloc, sink).await? {
-                self.done = true;
-                break;
-            }
-        }
-        Ok(self.done)
-    }
-
-    /// Flush any trailing buffered bytes/frame and finalize the turn (enforcing safety
-    /// isolation and RFC-0001 B4 validation before emitting `ToolCallProposed` or `Completed`).
-    pub async fn finish(
-        self,
-        ctx: &ParseContext,
-        id_alloc: &LogicalCallIdAllocator,
-        replay_store: Option<&dyn ReplayPayloadStore>,
-        event_tx: &mpsc::Sender<ProviderEvent>,
-    ) -> Result<ProviderTurnResult, VertexError> {
-        let mut sink = EventSink::Direct(event_tx);
-        self.finish_with_sink(ctx, id_alloc, replay_store, &mut sink)
-            .await
-    }
-
-    pub(crate) async fn finish_with_sink(
-        mut self,
-        ctx: &ParseContext,
-        id_alloc: &LogicalCallIdAllocator,
-        replay_store: Option<&dyn ReplayPayloadStore>,
-        sink: &mut EventSink<'_>,
-    ) -> Result<ProviderTurnResult, VertexError> {
-        if !self.done {
-            if let Some(frame) = self.decoder.finish().map_err(sse_utf8_error)? {
-                self.done =
-                    process_sse_data(&frame.data, &mut self.acc, ctx, id_alloc, sink).await?;
-            }
-        }
-
-        if !self.acc.seen_any_chunk {
-            return Err(VertexError::MalformedResponse(
-                "Google Vertex AI SSE stream contained zero response chunks".to_owned(),
-            ));
-        }
-
-        if !self.done && !self.acc.has_end_marker() {
-            return Err(VertexError::MalformedResponse(
-                "Google Vertex AI SSE stream ended before `finishReason`, so the reply is incomplete"
-                    .to_owned(),
-            ));
-        }
-
-        finalize_turn(self.acc, ctx, replay_store, sink).await
-    }
-}
-
-fn sse_utf8_error(error: SseUtf8Error) -> VertexError {
-    let prefix = if error.in_last_line { "trailing " } else { "" };
-    VertexError::MalformedResponse(format!(
-        "{prefix}Vertex SSE line is not valid UTF-8: {}",
-        error.line_error
-    ))
-}
-
-/// Parse a Vertex AI Gemini `streamGenerateContent?alt=sse` stream from arbitrary byte chunks
-/// (losslessly reassembling multi-byte UTF-8 characters split across network chunks).
-pub async fn parse_vertex_chunks<I, B>(
-    chunks: I,
-    ctx: &ParseContext,
-    id_alloc: &LogicalCallIdAllocator,
-    replay_store: Option<&dyn ReplayPayloadStore>,
-    event_tx: &mpsc::Sender<ProviderEvent>,
-) -> Result<ProviderTurnResult, VertexError>
-where
-    I: IntoIterator<Item = B>,
-    B: AsRef<[u8]>,
-{
-    let mut parser = VertexSseParser::new();
-    for chunk in chunks {
-        if parser
-            .push_chunk(chunk.as_ref(), ctx, id_alloc, event_tx)
-            .await?
-        {
-            break;
-        }
-    }
-    parser.finish(ctx, id_alloc, replay_store, event_tx).await
-}
-
-/// Parse a complete Vertex AI Gemini SSE payload.
-pub async fn parse_vertex_stream(
-    sse_bytes: &[u8],
-    ctx: &ParseContext,
-    id_alloc: &LogicalCallIdAllocator,
-    replay_store: Option<&dyn ReplayPayloadStore>,
-    event_tx: &mpsc::Sender<ProviderEvent>,
-) -> Result<ProviderTurnResult, VertexError> {
-    parse_vertex_chunks([sse_bytes], ctx, id_alloc, replay_store, event_tx).await
-}
-
 async fn process_sse_data(
     data: &str,
     acc: &mut StreamAccumulator,
     ctx: &ParseContext,
     id_alloc: &LogicalCallIdAllocator,
-    sink: &mut EventSink<'_>,
+    gate: &mut EventGate<'_>,
 ) -> Result<bool, VertexError> {
     let trimmed = data.trim();
     if trimmed.is_empty() {
@@ -295,7 +154,7 @@ async fn process_sse_data(
     let chunk: Value = serde_json::from_str(trimmed).map_err(|error| {
         VertexError::MalformedResponse(format!("invalid Vertex SSE JSON chunk: {error}"))
     })?;
-    ingest_chunk(acc, &chunk, ctx, id_alloc, sink).await?;
+    ingest_chunk(acc, &chunk, ctx, id_alloc, gate).await?;
     Ok(false)
 }
 
@@ -307,16 +166,16 @@ pub async fn parse_vertex_body(
     replay_store: Option<&dyn ReplayPayloadStore>,
     event_tx: &mpsc::Sender<ProviderEvent>,
 ) -> Result<ProviderTurnResult, VertexError> {
-    let mut sink = EventSink::Direct(event_tx);
-    parse_vertex_body_with_sink(json_bytes, ctx, id_alloc, replay_store, &mut sink).await
+    let mut gate = EventGate::passthrough(event_tx);
+    parse_vertex_body_with_gate(json_bytes, ctx, id_alloc, replay_store, &mut gate).await
 }
 
-pub(crate) async fn parse_vertex_body_with_sink(
+pub(crate) async fn parse_vertex_body_with_gate(
     json_bytes: &[u8],
     ctx: &ParseContext,
     id_alloc: &LogicalCallIdAllocator,
     replay_store: Option<&dyn ReplayPayloadStore>,
-    sink: &mut EventSink<'_>,
+    gate: &mut EventGate<'_>,
 ) -> Result<ProviderTurnResult, VertexError> {
     let payload: Value = serde_json::from_slice(json_bytes).map_err(|error| {
         VertexError::MalformedResponse(format!("invalid Vertex JSON response body: {error}"))
@@ -325,11 +184,11 @@ pub(crate) async fn parse_vertex_body_with_sink(
     let mut acc = StreamAccumulator::default();
     match &payload {
         Value::Object(_) => {
-            ingest_chunk(&mut acc, &payload, ctx, id_alloc, sink).await?;
+            ingest_chunk(&mut acc, &payload, ctx, id_alloc, gate).await?;
         }
         Value::Array(chunks) => {
             for chunk in chunks {
-                ingest_chunk(&mut acc, chunk, ctx, id_alloc, sink).await?;
+                ingest_chunk(&mut acc, chunk, ctx, id_alloc, gate).await?;
             }
         }
         _ => {
@@ -345,7 +204,7 @@ pub(crate) async fn parse_vertex_body_with_sink(
         ));
     }
 
-    finalize_turn(acc, ctx, replay_store, sink).await
+    finalize_turn(acc, ctx, replay_store, gate).await
 }
 
 async fn ingest_chunk(
@@ -353,7 +212,7 @@ async fn ingest_chunk(
     chunk: &Value,
     ctx: &ParseContext,
     id_alloc: &LogicalCallIdAllocator,
-    sink: &mut EventSink<'_>,
+    gate: &mut EventGate<'_>,
 ) -> Result<(), VertexError> {
     if !chunk.is_object() {
         return Err(VertexError::MalformedResponse(
@@ -374,7 +233,7 @@ async fn ingest_chunk(
     {
         acc.response_id = Some(resp_id.to_owned());
     }
-    ensure_acknowledged(acc, ctx, sink).await?;
+    ensure_acknowledged(acc, ctx, gate).await?;
 
     if let Some(pf) = chunk.get("promptFeedback") {
         if let Some(block_reason) = pf
@@ -406,7 +265,7 @@ async fn ingest_chunk(
             .and_then(Value::as_array)
         {
             for (part_idx, part) in parts_arr.iter().enumerate() {
-                ingest_part(acc, part, part_idx == 0, id_alloc, sink).await?;
+                ingest_part(acc, part, part_idx == 0, id_alloc, gate).await?;
             }
         }
         if let Some(reason) = candidate
@@ -426,7 +285,7 @@ async fn ingest_part(
     part: &Value,
     allow_coalesce: bool,
     id_alloc: &LogicalCallIdAllocator,
-    sink: &mut EventSink<'_>,
+    gate: &mut EventGate<'_>,
 ) -> Result<(), VertexError> {
     let thought_sig = part
         .get("thoughtSignature")
@@ -459,10 +318,13 @@ async fn ingest_part(
 
         if let Ok(args_str) = serde_json::to_string(&arguments_json) {
             if !args_str.is_empty() && args_str != "{}" {
-                sink.emit(ProviderEvent::ToolCallArgumentsDelta {
-                    logical_call_id,
-                    delta_json: args_str,
-                })
+                send_gate_event(
+                    gate,
+                    ProviderEvent::ToolCallArgumentsDelta {
+                        logical_call_id,
+                        delta_json: args_str,
+                    },
+                )
                 .await?;
             }
         }
@@ -482,9 +344,12 @@ async fn ingest_part(
     if is_thought {
         let piece = part.get("text").and_then(Value::as_str).unwrap_or("");
         if !piece.is_empty() {
-            sink.emit(ProviderEvent::ReasoningDelta {
-                delta: piece.to_owned(),
-            })
+            send_gate_event(
+                gate,
+                ProviderEvent::ReasoningDelta {
+                    delta: piece.to_owned(),
+                },
+            )
             .await?;
         }
 
@@ -510,9 +375,12 @@ async fn ingest_part(
 
     if let Some(piece) = part.get("text").and_then(Value::as_str) {
         if !piece.is_empty() {
-            sink.emit(ProviderEvent::TextDelta {
-                delta: piece.to_owned(),
-            })
+            send_gate_event(
+                gate,
+                ProviderEvent::TextDelta {
+                    delta: piece.to_owned(),
+                },
+            )
             .await?;
         }
 
@@ -539,7 +407,7 @@ async fn finalize_turn(
     acc: StreamAccumulator,
     ctx: &ParseContext,
     replay_store: Option<&dyn ReplayPayloadStore>,
-    sink: &mut EventSink<'_>,
+    gate: &mut EventGate<'_>,
 ) -> Result<ProviderTurnResult, VertexError> {
     let usage = acc.usage.unwrap_or_default();
     let has_usage = acc.usage.is_some();
@@ -556,13 +424,16 @@ async fn finalize_turn(
                 |detail| format!("Vertex prompt blocked ({block_reason}): {detail}"),
             );
 
-        sink.emit(ProviderEvent::RefusalDiagnostic {
-            message: msg,
-            provider_code: Some(block_reason.clone()),
-        })
+        send_gate_event(
+            gate,
+            ProviderEvent::RefusalDiagnostic {
+                message: msg,
+                provider_code: Some(block_reason.clone()),
+            },
+        )
         .await?;
         if has_usage {
-            sink.emit(ProviderEvent::UsageUpdate(usage)).await?;
+            send_gate_event(gate, ProviderEvent::UsageUpdate(usage)).await?;
         }
 
         let result = ProviderTurnResult {
@@ -574,20 +445,23 @@ async fn finalize_turn(
             replay_attachments: Vec::new(),
             continuation: None,
         };
-        sink.emit(ProviderEvent::Completed(result.clone())).await?;
+        send_gate_event(gate, ProviderEvent::Completed(result.clone())).await?;
         return Ok(result);
     }
 
     if let Some(ref reason) = acc.finish_reason {
         if is_safety_or_refusal_finish_reason(reason) {
             let msg = format!("Vertex response isolated due to finishReason={reason}");
-            sink.emit(ProviderEvent::RefusalDiagnostic {
-                message: msg,
-                provider_code: Some(reason.clone()),
-            })
+            send_gate_event(
+                gate,
+                ProviderEvent::RefusalDiagnostic {
+                    message: msg,
+                    provider_code: Some(reason.clone()),
+                },
+            )
             .await?;
             if has_usage {
-                sink.emit(ProviderEvent::UsageUpdate(usage)).await?;
+                send_gate_event(gate, ProviderEvent::UsageUpdate(usage)).await?;
             }
 
             let finish_reason = if is_malformed_finish_reason(reason) {
@@ -605,7 +479,7 @@ async fn finalize_turn(
                 replay_attachments: Vec::new(),
                 continuation: None,
             };
-            sink.emit(ProviderEvent::Completed(result.clone())).await?;
+            send_gate_event(gate, ProviderEvent::Completed(result.clone())).await?;
             return Ok(result);
         }
     }
@@ -637,7 +511,7 @@ async fn finalize_turn(
         }
 
         if has_usage {
-            sink.emit(ProviderEvent::UsageUpdate(usage)).await?;
+            send_gate_event(gate, ProviderEvent::UsageUpdate(usage)).await?;
         }
 
         let result = ProviderTurnResult {
@@ -649,7 +523,7 @@ async fn finalize_turn(
             replay_attachments: Vec::new(),
             continuation: None,
         };
-        sink.emit(ProviderEvent::Completed(result.clone())).await?;
+        send_gate_event(gate, ProviderEvent::Completed(result.clone())).await?;
         return Ok(result);
     }
 
@@ -781,12 +655,11 @@ async fn finalize_turn(
     }
 
     for spec in &tool_calls {
-        sink.emit(ProviderEvent::ToolCallProposed(spec.clone()))
-            .await?;
+        send_gate_event(gate, ProviderEvent::ToolCallProposed(spec.clone())).await?;
     }
 
     if has_usage {
-        sink.emit(ProviderEvent::UsageUpdate(usage)).await?;
+        send_gate_event(gate, ProviderEvent::UsageUpdate(usage)).await?;
     }
 
     let replay_attachments = build_replay_attachments(
@@ -797,8 +670,7 @@ async fn finalize_turn(
         replay_store,
     )?;
     for att in &replay_attachments {
-        sink.emit(ProviderEvent::ReplayAttachmentProduced(att.clone()))
-            .await?;
+        send_gate_event(gate, ProviderEvent::ReplayAttachmentProduced(att.clone())).await?;
     }
 
     let finish_reason = determine_finish_reason(has_host_tool_calls, acc.finish_reason.as_deref());
@@ -813,7 +685,7 @@ async fn finalize_turn(
         continuation: None,
     };
 
-    sink.emit(ProviderEvent::Completed(result.clone())).await?;
+    send_gate_event(gate, ProviderEvent::Completed(result.clone())).await?;
     Ok(result)
 }
 
@@ -969,15 +841,27 @@ fn build_replay_attachments(
 async fn ensure_acknowledged(
     acc: &mut StreamAccumulator,
     ctx: &ParseContext,
-    sink: &mut EventSink<'_>,
+    gate: &mut EventGate<'_>,
 ) -> Result<(), VertexError> {
     if !acc.acknowledged {
         acc.acknowledged = true;
-        sink.emit(ProviderEvent::RequestAcknowledged {
-            response_id: acc.response_id.clone(),
-            acknowledged_at_unix_ms: ctx.now_unix_ms,
-        })
+        send_gate_event(
+            gate,
+            ProviderEvent::RequestAcknowledged {
+                response_id: acc.response_id.clone(),
+                acknowledged_at_unix_ms: ctx.now_unix_ms,
+            },
+        )
         .await?;
     }
     Ok(())
+}
+
+async fn send_gate_event(
+    gate: &mut EventGate<'_>,
+    event: ProviderEvent,
+) -> Result<(), VertexError> {
+    gate.send(event)
+        .await
+        .map_err(|_| VertexError::StreamReceiverClosed)
 }

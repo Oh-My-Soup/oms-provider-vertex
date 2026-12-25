@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use oms_contracts::{BlobRef, ContractError, LogicalCallId};
+use oms_contracts::{ContractError, LogicalCallId};
 use oms_provider_support::{
     ErrorCodeField, ImageEncodeError, JsonErrorFormat, LogicalCallIdsExhausted,
     ReplayDigestMismatch, UnresolvedContribution,
@@ -92,11 +92,6 @@ pub enum VertexError {
     #[error("image encoding error: {0}")]
     ImageEncode(#[from] ImageEncodeError),
 
-    /// Request contained an `ImageRef` block, but no [`oms_provider_support::ImagePayloadResolver`]
-    /// was configured on the provider or encoder.
-    #[error("no image payload resolver configured for image {blob_ref}")]
-    MissingImageResolver { blob_ref: BlobRef },
-
     /// JSON encoding or decoding failure.
     #[error("JSON codec error: {0}")]
     Json(String),
@@ -144,11 +139,11 @@ impl From<VertexError> for SdkError {
                 ImageEncodeError::MissingPayload { .. } => Self::NotFound(img_err.to_string()),
                 ImageEncodeError::UnsupportedMediaType { .. }
                 | ImageEncodeError::EmptyPayload { .. }
-                | ImageEncodeError::PayloadTooLarge { .. } => {
+                | ImageEncodeError::PayloadTooLarge { .. }
+                | ImageEncodeError::NotContentAddressed { .. } => {
                     Self::InvalidArgument(img_err.to_string())
                 }
             },
-            VertexError::MissingImageResolver { .. } => Self::InvalidArgument(err.to_string()),
             VertexError::StreamReceiverClosed => {
                 Self::Cancelled("provider event receiver dropped".to_owned())
             }

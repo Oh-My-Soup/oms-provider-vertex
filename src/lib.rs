@@ -23,19 +23,21 @@
 //!   `PROHIBITED_CONTENT`, `MALFORMED_FUNCTION_CALL`, and `promptFeedback.blockReason` into
 //!   `ProviderEvent::RefusalDiagnostic` rather than canonical replay.
 //! - **Bounded Pre-Delta Transient HTTP & Empty-Completion Retry (`R9`, `R13`)**: Wraps pre-delta
-//!   HTTP dispatch in [`oms_provider_support::retry::execute_pre_delta_with_retry`] with a
-//!   configurable [`RetryPolicy`] (honoring `408`/`424`/`429`/`500`/`502`/`503`/`504`/`529` and
-//!   `Retry-After` headers plus benign empty-completion retries via
-//!   [`oms_provider_support::retry::evaluate_empty_completion_retry`]), strictly forbidding retries
+//!   HTTP dispatch in [`oms_provider_support::retry::run_pre_delta_turn`] with a
+//!   configurable [`RetryPolicy`] (honoring `408`/`424`/`429`/`500`/`502`/`503`/`504`/`529`,
+//!   `Retry-After`, and `google.rpc.RetryInfo` delays plus benign empty-completion retries via
+//!   [`oms_provider_support::retry::is_benign_empty_completion`]), strictly forbidding retries
 //!   once any assistant output delta has crossed downstream while preserving
 //!   `ScopedHttpCredentialBroker` and `RedirectPolicy::DenyAll` (`R19`).
 //! - **Native Multimodal `ImageRef` Wire Encoding**: Resolves [`oms_contracts::ContentBlock::ImageRef`]
 //!   via [`ImagePayloadResolver`] into Vertex Gemini `{"inlineData": {"mimeType": ..., "data": ...}}`
-//!   parts with fail-closed MIME allowlist, size-cap, and SHA-256 verification.
-//! - **Wave 0 [`oms_contracts::ModelRequestOptions`] Support**: Implements
+//!   parts within a 20 MiB per-request byte budget (newest first), degrading unavailable, oversized,
+//!   `image/gif`, or unconfigured-resolver references cleanly to `[image_ref: ...]` placeholder text.
+//! - **Per-Request [`oms_contracts::ModelRequestOptions`] Support**: Implements
 //!   [`oms_sdk::Provider::stream_turn_with_options`] mapping [`oms_contracts::SamplingParams`] into
-//!   `generationConfig` (`temperature`, `topP`, `topK`, `maxOutputTokens`, `stopSequences`) and
-//!   [`oms_contracts::ServiceTier`] onto `x-vertex-ai-llm-shared-request-type`.
+//!   `generationConfig` (`temperature`, `topP`, `topK`, `maxOutputTokens`, `stopSequences` up to 5)
+//!   and [`oms_contracts::ServiceTier`] onto `x-vertex-ai-llm-shared-request-type` (`flex` on
+//!   `VertexLocation::Global` only).
 //! - **UTF-8-Safe Chunked SSE Parsing**: Incrementally buffers raw bytes across network
 //!   chunk boundaries so multi-byte UTF-8 characters split across frames decode losslessly.
 
@@ -44,6 +46,7 @@
 pub mod config;
 pub mod encode;
 pub mod error;
+pub mod model_rules;
 pub mod parse;
 pub mod provider;
 pub mod replay;
@@ -61,11 +64,15 @@ pub use encode::{
     ALLOWED_IMAGE_MIME_TYPES, AllowedImageMime, ContributionResolver, EncodeOptions,
     EncodedImageBlock, EncodedVertexRequest, ImageDetail, ImageEncodeError, ImagePayloadLookup,
     ImagePayloadResolver, InMemoryContributionResolver, InMemoryImagePayloadResolver,
-    MAX_INLINE_IMAGE_BYTES, compute_projection_digest, effective_model,
-    encode_function_declaration, encode_tool_outcome, encode_vertex_request,
-    encode_vertex_request_with_options,
+    MAX_INLINE_IMAGE_BYTES, MAX_TOTAL_INLINE_IMAGE_BYTES, MAX_VERTEX_STOP_SEQUENCES,
+    compute_projection_digest, effective_model, encode_function_declaration, encode_tool_outcome,
+    encode_vertex_request, encode_vertex_request_with_options,
 };
 pub use error::{MalformedCorrelationKind, VertexError};
+pub use model_rules::{
+    MODEL_RULES, VertexModelCapabilities, model_capabilities,
+    model_supports_function_response_parts,
+};
 pub use oms_contracts::ProviderEvent as ProviderStreamEvent;
 pub use oms_sdk::Provider as ModelProvider;
 pub use parse::{

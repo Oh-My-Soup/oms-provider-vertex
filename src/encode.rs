@@ -34,12 +34,15 @@ use oms_provider_support::{
 pub use oms_sdk::{ContributionResolver, InMemoryContributionResolver};
 use serde_json::{Map, Value, json};
 
+pub use self::request_parts::{MAX_TOTAL_INLINE_IMAGE_BYTES, MAX_VERTEX_STOP_SEQUENCES};
 use self::request_parts::{
-    build_generation_config, encode_image_ref_part, encode_tool_outcome_with_images,
+    RequestImagePlan, ResolvedImagePart, build_generation_config, encode_tool_outcome_parts,
+    image_placeholder_text,
 };
 use crate::{
     config::{PROVIDER_MODULE_ID, VertexGeminiConfig, resolve_vertex_endpoint},
     error::{MalformedCorrelationKind, VertexError},
+    model_rules::model_supports_function_response_parts,
     replay::{
         ReplayPayloadStore, VertexCallCorrelation, VertexCorrelationPayload,
         VertexSignedBlocksPayload, VertexSignedPartKind, VertexSignedPartRecord,
@@ -48,7 +51,7 @@ use crate::{
 };
 
 /// Options controlling Vertex request encoding (contribution lookup, verbatim replay store,
-/// multimodal image payload resolution, and Wave 0 [`ModelRequestOptions`]).
+/// multimodal image payload resolution, and per-request [`ModelRequestOptions`]).
 #[derive(Default)]
 pub struct EncodeOptions<'a> {
     pub contribution_resolver: Option<&'a dyn ContributionResolver>,
@@ -156,125 +159,17 @@ pub fn encode_function_declaration(desc: &ToolDescriptor) -> Value {
 }
 
 /// Encode a canonical [`ToolOutcome`] into Vertex Gemini's `functionResponse.response` object
-/// (`{"output": ...}` on success, `{"error": "<non-empty>"}` on failure/denial/cancel/unknown).
+/// (`{"output": ...}` on success, `{"error": "<non-empty>"}` on failure/denial/cancel/unknown),
+/// formatting any [`ContentBlock::ImageRef`] blocks as `[image_ref: ...]` placeholder text.
 pub fn encode_tool_outcome(outcome: &ToolOutcome) -> Value {
-    match outcome {
-        ToolOutcome::Completed { output } => {
-            let mut text_segments: Vec<String> = Vec::new();
-            for block in &output.content_blocks {
-                match block {
-                    ContentBlock::Text { text } => text_segments.push(text.clone()),
-                    ContentBlock::Redacted { reason, .. } => {
-                        text_segments.push(format!("[redacted: {reason}]"));
-                    }
-                    ContentBlock::ArtifactRef {
-                        blob_ref,
-                        media_type,
-                        label,
-                    } => {
-                        let display = label.as_deref().unwrap_or(blob_ref.as_str());
-                        text_segments.push(format!("[artifact: {display} ({media_type})]"));
-                    }
-                    ContentBlock::ImageRef {
-                        blob_ref,
-                        media_type,
-                    } => {
-                        text_segments.push(format!("[image_ref: {media_type} {blob_ref}]"));
-                    }
-                    ContentBlock::Reasoning { .. }
-                    | ContentBlock::ToolCall(_)
-                    | ContentBlock::ToolResult(_) => {}
-                }
-            }
-            let joined = text_segments.join("\n");
-            let text_value = if !joined.trim().is_empty() {
-                joined
-            } else if !output.details_json.is_null() {
-                serde_json::to_string(&output.details_json).unwrap_or_else(|_| "{}".to_owned())
-            } else if output.is_error {
-                "tool execution failed".to_owned()
-            } else {
-                String::new()
-            };
-            if output.is_error {
-                let non_empty = if text_value.trim().is_empty() {
-                    "tool execution failed".to_owned()
-                } else {
-                    text_value
-                };
-                json!({ "error": non_empty })
-            } else {
-                json!({ "output": text_value })
-            }
-        }
-        ToolOutcome::Failed {
-            error_code,
-            message,
-            retryable,
-        } => {
-            let non_empty = if message.trim().is_empty() {
-                "tool execution failed"
-            } else {
-                message.as_str()
-            };
-            let code = if error_code.trim().is_empty() {
-                "tool_failed"
-            } else {
-                error_code.as_str()
-            };
-            json!({
-                "error": non_empty,
-                "status": "failed",
-                "error_code": code,
-                "retryable": retryable,
-            })
-        }
-        ToolOutcome::Denied {
-            reason,
-            hard_denial,
-        } => {
-            let non_empty = if reason.trim().is_empty() {
-                "tool execution denied"
-            } else {
-                reason.as_str()
-            };
-            json!({
-                "error": non_empty,
-                "status": "denied",
-                "hard_denial": hard_denial,
-            })
-        }
-        ToolOutcome::Cancelled {
-            reason,
-            non_execution_proven,
-        } => {
-            let non_empty = if reason.trim().is_empty() {
-                "tool execution cancelled"
-            } else {
-                reason.as_str()
-            };
-            json!({
-                "error": non_empty,
-                "status": "cancelled",
-                "non_execution_proven": non_execution_proven,
-            })
-        }
-        ToolOutcome::OutcomeUnknown {
-            reason,
-            last_observed_state,
-        } => {
-            let non_empty = if reason.trim().is_empty() {
-                "tool execution outcome unknown"
-            } else {
-                reason.as_str()
-            };
-            json!({
-                "error": non_empty,
-                "status": "outcome_unknown",
-                "last_observed_state": last_observed_state,
-            })
-        }
-    }
+    encode_tool_outcome_parts(
+        outcome,
+        |_, blob_ref, media_type| {
+            ResolvedImagePart::Placeholder(image_placeholder_text(blob_ref, media_type))
+        },
+        None,
+    )
+    .0
 }
 
 /// Convenience wrapper around [`encode_vertex_request_with_options`].
@@ -370,6 +265,10 @@ pub fn encode_vertex_request_with_options(
         }
     }
 
+    let supports_fn_resp_parts = model_supports_function_response_parts(model);
+    let image_plan =
+        RequestImagePlan::resolve(&plan.messages, msg_start_idx, options.image_resolver)?;
+
     let mut contents: Vec<Value> = Vec::new();
 
     contents.extend(contributions.prefix.iter().map(|text| user_text(text)));
@@ -387,9 +286,9 @@ pub fn encode_vertex_request_with_options(
         match msg.role {
             MessageRole::System | MessageRole::Developer | MessageRole::User => {
                 let mut parts: Vec<Value> = Vec::new();
-                let mut inline_results: Vec<&ToolResultBlock> = Vec::new();
+                let mut inline_results: Vec<(usize, usize, &ToolResultBlock)> = Vec::new();
 
-                for block in &msg.content {
+                for (block_idx, block) in msg.content.iter().enumerate() {
                     match block {
                         ContentBlock::Text { text } => {
                             if !text.is_empty() {
@@ -400,11 +299,11 @@ pub fn encode_vertex_request_with_options(
                             blob_ref,
                             media_type,
                         } => {
-                            parts.push(encode_image_ref_part(
-                                blob_ref,
-                                media_type,
-                                options.image_resolver,
-                            )?);
+                            parts.push(
+                                image_plan
+                                    .get((idx, block_idx, None), blob_ref, media_type)
+                                    .into_content_part(),
+                            );
                         }
                         ContentBlock::ArtifactRef {
                             blob_ref,
@@ -422,25 +321,35 @@ pub fn encode_vertex_request_with_options(
                             }));
                         }
                         ContentBlock::ToolResult(res) => {
-                            inline_results.push(res);
+                            inline_results.push((idx, block_idx, res));
                         }
                         ContentBlock::Reasoning { .. } | ContentBlock::ToolCall(_) => {}
                     }
                 }
 
                 if !inline_results.is_empty() {
-                    let mut resp_parts = encode_ordered_function_responses(
+                    let encoded_responses = encode_ordered_function_responses(
                         &inline_results,
                         &call_meta_by_logical,
                         &resolved_replay.correlations_by_logical,
                         &expected_call_order,
-                        options.image_resolver,
+                        &image_plan,
+                        supports_fn_resp_parts,
                     )?;
-                    resp_parts.extend(parts);
-                    contents.push(json!({
-                        "role": "user",
-                        "parts": resp_parts,
-                    }));
+                    if !encoded_responses.function_response_parts.is_empty() {
+                        contents.push(json!({
+                            "role": "user",
+                            "parts": encoded_responses.function_response_parts,
+                        }));
+                    }
+                    let mut followup_parts = encoded_responses.followup_image_parts;
+                    followup_parts.extend(parts);
+                    if !followup_parts.is_empty() {
+                        contents.push(json!({
+                            "role": "user",
+                            "parts": followup_parts,
+                        }));
+                    }
                     expected_call_order.clear();
                 } else if !parts.is_empty() {
                     contents.push(json!({
@@ -471,31 +380,38 @@ pub fn encode_vertex_request_with_options(
             }
 
             MessageRole::Tool => {
-                let mut grouped_results: Vec<&ToolResultBlock> = Vec::new();
+                let mut grouped_results: Vec<(usize, usize, &ToolResultBlock)> = Vec::new();
                 while let Some(tool_msg) = plan
                     .messages
                     .get(idx)
                     .filter(|next| next.role == MessageRole::Tool)
                 {
-                    for block in &tool_msg.content {
+                    for (block_idx, block) in tool_msg.content.iter().enumerate() {
                         if let ContentBlock::ToolResult(res) = block {
-                            grouped_results.push(res);
+                            grouped_results.push((idx, block_idx, res));
                         }
                     }
                     idx += 1;
                 }
 
-                let resp_parts = encode_ordered_function_responses(
+                let encoded_responses = encode_ordered_function_responses(
                     &grouped_results,
                     &call_meta_by_logical,
                     &resolved_replay.correlations_by_logical,
                     &expected_call_order,
-                    options.image_resolver,
+                    &image_plan,
+                    supports_fn_resp_parts,
                 )?;
-                if !resp_parts.is_empty() {
+                if !encoded_responses.function_response_parts.is_empty() {
                     contents.push(json!({
                         "role": "user",
-                        "parts": resp_parts,
+                        "parts": encoded_responses.function_response_parts,
+                    }));
+                }
+                if !encoded_responses.followup_image_parts.is_empty() {
+                    contents.push(json!({
+                        "role": "user",
+                        "parts": encoded_responses.followup_image_parts,
                     }));
                 }
                 expected_call_order.clear();
@@ -525,7 +441,7 @@ pub fn encode_vertex_request_with_options(
         );
     }
 
-    if let Some(gen_cfg) = build_generation_config(config, options.request_options) {
+    if let Some(gen_cfg) = build_generation_config(config, options.request_options)? {
         body.insert("generationConfig".to_owned(), gen_cfg);
     }
 
@@ -880,17 +796,32 @@ fn extract_host_call_order(
         .collect()
 }
 
+struct EncodedFunctionResponses {
+    function_response_parts: Vec<Value>,
+    followup_image_parts: Vec<Value>,
+}
+
+struct ResolvedToolResponse<'a> {
+    canonical_pos: usize,
+    orig_idx: usize,
+    msg_idx: usize,
+    block_idx: usize,
+    result: &'a ToolResultBlock,
+    tool_name: String,
+    native_id: Option<String>,
+}
+
 fn encode_ordered_function_responses(
-    results: &[&ToolResultBlock],
+    results: &[(usize, usize, &ToolResultBlock)],
     call_meta_by_logical: &HashMap<LogicalCallId, (String, Option<ProviderCallId>)>,
     correlations_by_logical: &HashMap<LogicalCallId, VertexCallCorrelation>,
     expected_call_order: &[(LogicalCallId, Option<ProviderCallId>, String)],
-    image_resolver: Option<&dyn ImagePayloadResolver>,
-) -> Result<Vec<Value>, VertexError> {
-    let mut resolved: Vec<(usize, usize, &ToolResultBlock, String, Option<String>)> =
-        Vec::with_capacity(results.len());
+    image_plan: &RequestImagePlan,
+    supports_function_response_parts: bool,
+) -> Result<EncodedFunctionResponses, VertexError> {
+    let mut resolved: Vec<ResolvedToolResponse<'_>> = Vec::with_capacity(results.len());
 
-    for (orig_idx, result) in results.iter().enumerate() {
+    for (orig_idx, (msg_idx, block_idx, result)) in results.iter().enumerate() {
         let corr_meta = correlations_by_logical.get(&result.logical_call_id);
         let call_meta = call_meta_by_logical.get(&result.logical_call_id);
 
@@ -933,31 +864,64 @@ fn encode_ordered_function_responses(
             .or_else(|| corr_meta.map(|corr| corr.call_ordinal))
             .unwrap_or(usize::MAX);
 
-        resolved.push((canonical_pos, orig_idx, result, tool_name, native_id));
+        resolved.push(ResolvedToolResponse {
+            canonical_pos,
+            orig_idx,
+            msg_idx: *msg_idx,
+            block_idx: *block_idx,
+            result,
+            tool_name,
+            native_id,
+        });
     }
 
-    resolved.sort_by_key(|(canonical_pos, orig_idx, _, _, _)| (*canonical_pos, *orig_idx));
+    resolved.sort_by_key(|item| (item.canonical_pos, item.orig_idx));
 
     let mut emitted_logical: HashSet<LogicalCallId> = HashSet::new();
-    let mut parts: Vec<Value> = Vec::with_capacity(resolved.len());
-    let mut trailing_image_parts: Vec<Value> = Vec::new();
+    let mut function_response_parts: Vec<Value> = Vec::with_capacity(resolved.len());
+    let mut followup_image_parts: Vec<Value> = Vec::new();
+    let mut legacy_image_counter: usize = 0;
 
-    for (_pos, _orig_idx, result, tool_name, native_id) in resolved {
-        if !emitted_logical.insert(result.logical_call_id) {
+    for item in resolved {
+        if !emitted_logical.insert(item.result.logical_call_id) {
             continue;
         }
-        let (response_obj, inline_images) =
-            encode_tool_outcome_with_images(&result.outcome, image_resolver)?;
+        let label_counter =
+            (!supports_function_response_parts).then_some(&mut legacy_image_counter);
+        let (response_obj, inline_images) = encode_tool_outcome_parts(
+            &item.result.outcome,
+            |sub_idx, blob_ref, media_type| {
+                image_plan.get(
+                    (item.msg_idx, item.block_idx, Some(sub_idx)),
+                    blob_ref,
+                    media_type,
+                )
+            },
+            label_counter,
+        );
         let mut fr = Map::new();
-        fr.insert("name".to_owned(), Value::String(tool_name));
+        fr.insert("name".to_owned(), Value::String(item.tool_name));
         fr.insert("response".to_owned(), response_obj);
-        if let Some(id) = native_id {
+        if let Some(id) = item.native_id {
             fr.insert("id".to_owned(), Value::String(id));
         }
-        parts.push(json!({ "functionResponse": Value::Object(fr) }));
-        trailing_image_parts.extend(inline_images);
+        if supports_function_response_parts && !inline_images.is_empty() {
+            let nested_parts: Vec<Value> =
+                inline_images.into_iter().map(|(_, part)| part).collect();
+            fr.insert("parts".to_owned(), Value::Array(nested_parts));
+        } else {
+            for (label, image_part) in inline_images {
+                if let Some(label_text) = label {
+                    followup_image_parts.push(json!({ "text": label_text }));
+                }
+                followup_image_parts.push(image_part);
+            }
+        }
+        function_response_parts.push(json!({ "functionResponse": Value::Object(fr) }));
     }
 
-    parts.extend(trailing_image_parts);
-    Ok(parts)
+    Ok(EncodedFunctionResponses {
+        function_response_parts,
+        followup_image_parts,
+    })
 }
