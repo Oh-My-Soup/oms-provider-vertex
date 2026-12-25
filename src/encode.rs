@@ -41,7 +41,9 @@ use self::request_parts::{
     ImageSlotKey, RequestImagePlan, ResolvedImagePart, build_generation_config,
     encode_tool_outcome_parts, image_placeholder_text,
 };
-pub use self::request_parts::{MAX_TOTAL_INLINE_IMAGE_BYTES, MAX_VERTEX_STOP_SEQUENCES};
+pub use self::request_parts::{
+    MAX_TOTAL_INLINE_IMAGE_BYTES, MAX_VERTEX_REQUEST_IMAGES, MAX_VERTEX_STOP_SEQUENCES,
+};
 use crate::{
     config::{PROVIDER_MODULE_ID, VertexGeminiConfig, resolve_vertex_endpoint},
     error::{MalformedCorrelationKind, VertexError},

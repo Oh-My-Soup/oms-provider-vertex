@@ -31,10 +31,10 @@
 //!   `ScopedHttpCredentialBroker` and `RedirectPolicy::DenyAll` (`R19`).
 //! - **Native Multimodal `ImageRef` Wire Encoding**: Resolves [`oms_contracts::ContentBlock::ImageRef`]
 //!   via [`ImagePayloadResolver`] into Vertex Gemini `{"inlineData": {"mimeType": ..., "data": ...}}`
-//!   parts within a 20 MiB per-request byte budget (newest first), degrading unavailable, oversized,
-//!   empty, unsupported-MIME (including `image/gif`), or unconfigured-resolver references cleanly to
-//!   `[image_ref: ...]` placeholder text while failing closed on non-content-addressed `BlobRef`s
-//!   and SHA-256 digest mismatches.
+//!   parts within a 16 MiB per-request base64 byte budget and at most 3,000 images (newest first),
+//!   degrading unavailable, oversized, empty, unsupported-MIME (including `image/gif`),
+//!   non-content-addressed, or unconfigured-resolver references cleanly to `[image_ref: ...]`
+//!   placeholder text while failing closed on SHA-256 digest mismatches.
 //! - **Per-Request [`oms_contracts::ModelRequestOptions`] Support**: Implements
 //!   [`oms_sdk::Provider::stream_turn_with_options`] mapping [`oms_contracts::SamplingParams`] into
 //!   `generationConfig` (`temperature`, `topP`, `topK`, `maxOutputTokens`, `stopSequences` up to 5)
@@ -67,9 +67,10 @@ pub use encode::{
     ALLOWED_IMAGE_MIME_TYPES, AllowedImageMime, ContributionResolver, EncodeOptions,
     EncodedImageBlock, EncodedVertexRequest, ImageDetail, ImageEncodeError, ImagePayloadLookup,
     ImagePayloadResolver, InMemoryContributionResolver, InMemoryImagePayloadResolver,
-    MAX_INLINE_IMAGE_BYTES, MAX_TOTAL_INLINE_IMAGE_BYTES, MAX_VERTEX_STOP_SEQUENCES,
-    compute_projection_digest, effective_model, encode_function_declaration, encode_tool_outcome,
-    encode_vertex_request, encode_vertex_request_with_options,
+    MAX_INLINE_IMAGE_BYTES, MAX_TOTAL_INLINE_IMAGE_BYTES, MAX_VERTEX_REQUEST_IMAGES,
+    MAX_VERTEX_STOP_SEQUENCES, compute_projection_digest, effective_model,
+    encode_function_declaration, encode_tool_outcome, encode_vertex_request,
+    encode_vertex_request_with_options,
 };
 pub use error::{MalformedCorrelationKind, VertexError};
 pub use model_rules::{

@@ -9,7 +9,7 @@ use oms_contracts::{
     ToolOutcome,
 };
 use oms_provider_support::{
-    AllowedImageMime, ImageEncodeError, ImagePayloadResolver, MAX_INLINE_IMAGE_BYTES,
+    AllowedImageMime, ImageEncodeError, ImagePayloadResolver,
     resolve_and_encode_image_ref_with_limit,
 };
 use serde_json::{Map, Value, json};
@@ -19,12 +19,21 @@ use crate::{config::VertexGeminiConfig, error::VertexError};
 /// Maximum number of `stopSequences` accepted by the Vertex AI Gemini `GenerateContent` API.
 pub const MAX_VERTEX_STOP_SEQUENCES: usize = 5;
 
-/// Total raw byte budget across all inline `inlineData` images in a single Vertex request (`CS-37`).
+/// Maximum number of images in one request (`CS-37`):
+/// <https://docs.cloud.google.com/gemini/platform/models/capabilities/image-understanding>
+pub const MAX_VERTEX_REQUEST_IMAGES: usize = 3_000;
+
+/// Maximum base64 size of all inline images in one request (`CS-37`).
+///
+/// A Flex request has at most 20 MB, so more than 3.2 MB stay free for text and tools:
+/// <https://docs.cloud.google.com/gemini/platform/models/consumption-options/paygo/flex>
+/// The other tiers accept more, but get the same limit, so that the tier does not change what the
+/// model sees.
 ///
 /// Images are budgeted newest-first. An image that does not fit into the rest of the budget
 /// degrades cleanly to `[image_ref: <mime> <blob_ref>]` placeholder text, and smaller older images
 /// are still sent.
-pub const MAX_TOTAL_INLINE_IMAGE_BYTES: usize = MAX_INLINE_IMAGE_BYTES;
+pub const MAX_TOTAL_INLINE_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Result of resolving one [`ContentBlock::ImageRef`] slot for wire encoding.
 #[derive(Debug, Clone)]
@@ -33,7 +42,7 @@ pub(super) enum ResolvedImagePart {
     Inline(Value),
     /// Placeholder text used when no resolver is configured, the blob is unavailable/oversized/empty,
     /// the image format is unsupported by Vertex Gemini (such as `image/gif` or legacy media types),
-    /// or the request-wide image budget has been filled by newer images.
+    /// or the request-wide image limits have been reached by newer images.
     Placeholder(String),
 }
 
@@ -55,7 +64,8 @@ pub(super) struct ImageSlotKey {
     pub(super) tool_result_part: Option<usize>,
 }
 
-/// Pre-resolved multimodal image table enforcing [`MAX_TOTAL_INLINE_IMAGE_BYTES`] newest-first.
+/// Pre-resolved multimodal image table enforcing [`MAX_VERTEX_REQUEST_IMAGES`] and
+/// [`MAX_TOTAL_INLINE_IMAGE_BYTES`] newest-first.
 pub(super) enum RequestImagePlan {
     /// No [`ImagePayloadResolver`] was configured; every `ImageRef` degrades to placeholder text.
     NoResolver,
@@ -69,11 +79,12 @@ impl RequestImagePlan {
     /// - When `image_resolver` is `None`, returns [`Self::NoResolver`] so every image degrades to
     ///   `[image_ref: ...]` placeholder text and sessions remain operable without a resolver.
     /// - When `image_resolver` is `Some`:
-    ///   - Fails closed on non-content-addressed `BlobRef`s and SHA-256 digest mismatches.
+    ///   - Fails closed on SHA-256 digest mismatches.
     ///   - Degrades unsupported/disallowed MIME types (including `image/gif` and legacy
-    ///     `application/octet-stream`), empty payloads, missing/evicted blobs, and images that do
-    ///     not fit into the rest of [`MAX_TOTAL_INLINE_IMAGE_BYTES`] to placeholder text so session
-    ///     history never bricks subsequent turns.
+    ///     `application/octet-stream`), non-content-addressed `BlobRef`s, empty payloads,
+    ///     missing/evicted blobs, and images beyond [`MAX_VERTEX_REQUEST_IMAGES`] or the rest of
+    ///     [`MAX_TOTAL_INLINE_IMAGE_BYTES`] to placeholder text so session history never bricks
+    ///     subsequent turns.
     pub(super) fn resolve(
         messages: &[CanonicalMessage],
         msg_start_idx: usize,
@@ -134,7 +145,8 @@ impl RequestImagePlan {
         }
 
         let mut encoded_slots = HashMap::with_capacity(slots.len());
-        let mut remaining_bytes = MAX_TOTAL_INLINE_IMAGE_BYTES;
+        let mut remaining_encoded_bytes = MAX_TOTAL_INLINE_IMAGE_BYTES;
+        let mut inline_images = 0usize;
 
         // The resolver gets the rest of the budget as its limit, so an image that does not fit is
         // neither read nor encoded, and takes nothing from older images.
@@ -146,7 +158,7 @@ impl RequestImagePlan {
                 );
                 continue;
             };
-            if parsed_mime == AllowedImageMime::Gif {
+            if parsed_mime == AllowedImageMime::Gif || inline_images >= MAX_VERTEX_REQUEST_IMAGES {
                 encoded_slots.insert(
                     key,
                     ResolvedImagePart::Placeholder(image_placeholder_text(blob_ref, media_type)),
@@ -154,15 +166,18 @@ impl RequestImagePlan {
                 continue;
             }
 
+            let max_raw_bytes = remaining_encoded_bytes / 4 * 3;
             match resolve_and_encode_image_ref_with_limit(
                 blob_ref,
                 media_type,
                 resolver,
-                remaining_bytes,
+                max_raw_bytes,
                 None,
             ) {
                 Ok(encoded) => {
-                    remaining_bytes = remaining_bytes.saturating_sub(encoded.raw_byte_len());
+                    inline_images += 1;
+                    remaining_encoded_bytes =
+                        remaining_encoded_bytes.saturating_sub(encoded.base64_data().len());
                     encoded_slots.insert(
                         key,
                         ResolvedImagePart::Inline(encoded.to_google_inline_data_block()),
@@ -172,7 +187,8 @@ impl RequestImagePlan {
                     ImageEncodeError::MissingPayload { .. }
                     | ImageEncodeError::PayloadTooLarge { .. }
                     | ImageEncodeError::UnsupportedMediaType { .. }
-                    | ImageEncodeError::EmptyPayload { .. },
+                    | ImageEncodeError::EmptyPayload { .. }
+                    | ImageEncodeError::NotContentAddressed { .. },
                 ) => {
                     encoded_slots.insert(
                         key,
@@ -181,10 +197,9 @@ impl RequestImagePlan {
                         )),
                     );
                 }
-                Err(
-                    err @ (ImageEncodeError::NotContentAddressed { .. }
-                    | ImageEncodeError::DigestMismatch(_)),
-                ) => return Err(VertexError::ImageEncode(err)),
+                Err(err @ ImageEncodeError::DigestMismatch(_)) => {
+                    return Err(VertexError::ImageEncode(err));
+                }
             }
         }
 

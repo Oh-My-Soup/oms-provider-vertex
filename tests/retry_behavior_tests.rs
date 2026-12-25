@@ -21,13 +21,14 @@ use std::{
 
 use async_trait::async_trait;
 use oms_contracts::{
-    AttemptId, AuthorizationDomain, BranchId, CanonicalMessage, ContentBlock, ContentDigest,
-    HttpBrokerRequest, HttpBrokerResponse, MessageRole, ProviderAccountAffinity, ProviderEvent,
-    ProviderFinishReason, ProviderRequestPlan, RedirectPolicy, RunId, SecretHandleId, SessionId,
-    TurnId,
+    AttemptId, AuthorizationDomain, BranchId, CanonicalMessage, CapabilityEpoch, ContentBlock,
+    ContentDigest, HttpBrokerRequest, HttpBrokerResponse, LeaseEpoch, MessageRole, PolicyEpoch,
+    ProviderAccountAffinity, ProviderEvent, ProviderFinishReason, ProviderRequestPlan,
+    RedirectPolicy, RunId, SecretHandleId, SessionId, TurnId,
 };
 use oms_provider_vertex::{
-    FixedClock, RetryPolicy, VertexError, VertexGeminiConfig, VertexGeminiProvider, VertexLocation,
+    AtomicEpochProvider, EpochProvider, EpochSnapshot, FixedClock, RetryPolicy, VertexError,
+    VertexGeminiConfig, VertexGeminiProvider, VertexLocation,
 };
 use oms_sdk::{HttpBrokerStreamResponse, HttpCredentialBroker, Provider, SdkError};
 use oms_security_runtime::{
@@ -344,6 +345,105 @@ fn mock_config() -> VertexGeminiConfig {
         ProviderAccountAffinity::new("acct-vertex-retry").unwrap(),
         SecretHandleId::new("vertex-retry-oauth").unwrap(),
     )
+}
+
+/// Refuses every request with HTTP 503 and replaces the lease of the session meanwhile.
+struct LeaseReplacingBroker {
+    epochs: Arc<AtomicEpochProvider>,
+    seen: Mutex<Vec<LeaseEpoch>>,
+}
+
+#[async_trait]
+impl HttpCredentialBroker for LeaseReplacingBroker {
+    async fn execute_http(&self, req: HttpBrokerRequest) -> Result<HttpBrokerResponse, SdkError> {
+        self.seen.lock().unwrap().push(req.lease_epoch);
+
+        let current = self.epochs.current_epochs();
+        self.epochs.set(EpochSnapshot {
+            lease_epoch: LeaseEpoch::new(current.lease_epoch.as_u64() + 1),
+            ..current
+        });
+        Ok(HttpBrokerResponse {
+            status: 503,
+            headers: BTreeMap::new(),
+            body: Vec::new(),
+            final_url: req.url,
+            redirect_count: 0,
+        })
+    }
+}
+
+fn two_fast_attempts() -> RetryPolicy {
+    RetryPolicy::default()
+        .with_max_attempts(2)
+        .with_base_delay(Duration::from_millis(1))
+}
+
+#[tokio::test]
+async fn a_retry_keeps_the_epochs_of_the_turn() {
+    let epochs = Arc::new(AtomicEpochProvider::new(EpochSnapshot {
+        lease_epoch: LeaseEpoch::new(10),
+        policy_epoch: PolicyEpoch::new(3),
+        capability_epoch: CapabilityEpoch::new(7),
+    }));
+    let broker = Arc::new(LeaseReplacingBroker {
+        epochs: epochs.clone(),
+        seen: Mutex::default(),
+    });
+    let config = mock_config().with_retry_policy(two_fast_attempts());
+    let provider = VertexGeminiProvider::new(config, broker.clone())
+        .unwrap()
+        .with_epoch_provider(epochs);
+
+    let (tx, _rx) = mpsc::channel(8);
+    provider
+        .stream_turn_typed(user_text_plan("retry"), tx)
+        .await
+        .unwrap_err();
+    assert_eq!(*broker.seen.lock().unwrap(), [LeaseEpoch::new(10); 2]);
+}
+
+#[tokio::test]
+async fn a_too_long_prompt_is_not_retried_even_when_a_header_asks_for_it() {
+    let overflow = HttpBrokerResponse {
+        status: 400,
+        headers: BTreeMap::from([("x-should-retry".to_owned(), "true".to_owned())]),
+        body: json!({
+            "error": {
+                "status": "INVALID_ARGUMENT",
+                "message": "The input token count (1500000) exceeds the maximum number of tokens allowed (1048576)."
+            }
+        })
+        .to_string()
+        .into_bytes(),
+        final_url: "https://aiplatform.googleapis.com".to_owned(),
+        redirect_count: 0,
+    };
+    let broker = Arc::new(QueuedHttpBroker::new(vec![
+        Ok(overflow.clone()),
+        Ok(overflow),
+    ]));
+    let config = mock_config().with_retry_policy(two_fast_attempts());
+    let provider = VertexGeminiProvider::new(config, broker.clone()).unwrap();
+
+    let (tx, _rx) = mpsc::channel(8);
+    let error = provider
+        .stream_turn(user_text_plan("too long"), tx)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            SdkError::ProviderRejected {
+                status: 400,
+                retryable: false,
+                context_overflow: true,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(broker.attempts(), 1);
 }
 
 #[tokio::test]
