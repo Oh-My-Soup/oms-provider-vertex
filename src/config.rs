@@ -89,6 +89,17 @@ impl VertexLocation {
             Ok(format!("{loc}-aiplatform.googleapis.com"))
         }
     }
+
+    /// Returns `true` when this location supports Vertex AI Flex pay-as-you-go (`global` only).
+    pub const fn supports_flex_tier(&self) -> bool {
+        matches!(self, Self::Global)
+    }
+
+    /// Returns `true` when this location supports Vertex AI Priority pay-as-you-go
+    /// (`global`, `us`, or `eu` endpoints only).
+    pub fn supports_priority_tier(&self) -> bool {
+        matches!(self.as_str(), "global" | "us" | "eu")
+    }
 }
 
 /// Thinking effort level for Vertex Gemini 2.5+/3+ `generationConfig.thinkingConfig.thinkingLevel`.
@@ -249,7 +260,8 @@ pub struct VertexGeminiConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cached_content: Option<String>,
     /// Optional Vertex request service tier header control (`x-vertex-ai-llm-shared-request-type`).
-    /// `Flex` is sent only when [`Self::location`] is [`VertexLocation::Global`].
+    /// `Flex` is sent only on [`VertexLocation::Global`] for Flex-supported models with request
+    /// bodies up to 20 MB; `Priority` is sent only on `global`, `us`, or `eu` locations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_tier: Option<VertexServiceTier>,
     /// Redirect reauthorization policy passed to [`oms_sdk::HttpCredentialBroker`].

@@ -32,12 +32,15 @@
 //! - **Native Multimodal `ImageRef` Wire Encoding**: Resolves [`oms_contracts::ContentBlock::ImageRef`]
 //!   via [`ImagePayloadResolver`] into Vertex Gemini `{"inlineData": {"mimeType": ..., "data": ...}}`
 //!   parts within a 20 MiB per-request byte budget (newest first), degrading unavailable, oversized,
-//!   `image/gif`, or unconfigured-resolver references cleanly to `[image_ref: ...]` placeholder text.
+//!   empty, unsupported-MIME (including `image/gif`), or unconfigured-resolver references cleanly to
+//!   `[image_ref: ...]` placeholder text while failing closed on non-content-addressed `BlobRef`s
+//!   and SHA-256 digest mismatches.
 //! - **Per-Request [`oms_contracts::ModelRequestOptions`] Support**: Implements
 //!   [`oms_sdk::Provider::stream_turn_with_options`] mapping [`oms_contracts::SamplingParams`] into
 //!   `generationConfig` (`temperature`, `topP`, `topK`, `maxOutputTokens`, `stopSequences` up to 5)
-//!   and [`oms_contracts::ServiceTier`] onto `x-vertex-ai-llm-shared-request-type` (`flex` on
-//!   `VertexLocation::Global` only).
+//!   and [`oms_contracts::ServiceTier`] onto `x-vertex-ai-llm-shared-request-type` (`priority` on
+//!   `global`/`us`/`eu` locations; `flex` on `VertexLocation::Global` for Flex-supported models
+//!   with request bodies up to 20 MB).
 //! - **UTF-8-Safe Chunked SSE Parsing**: Incrementally buffers raw bytes across network
 //!   chunk boundaries so multi-byte UTF-8 characters split across frames decode losslessly.
 
@@ -70,7 +73,7 @@ pub use encode::{
 };
 pub use error::{MalformedCorrelationKind, VertexError};
 pub use model_rules::{
-    MODEL_RULES, VertexModelCapabilities, model_capabilities,
+    MODEL_RULES, VertexModelCapabilities, model_capabilities, model_supports_flex_tier,
     model_supports_function_response_parts,
 };
 pub use oms_contracts::ProviderEvent as ProviderStreamEvent;
@@ -79,7 +82,7 @@ pub use parse::{
     ParseContext, VertexSseParser, is_sse_response, parse_vertex_body, parse_vertex_chunks,
     parse_vertex_stream,
 };
-pub use provider::VertexGeminiProvider;
+pub use provider::{MAX_VERTEX_FLEX_REQUEST_BYTES, VertexGeminiProvider};
 pub use replay::{
     InMemoryReplayPayloadStore, ReplayPayloadStore, VertexCallCorrelation,
     VertexCorrelationPayload, VertexSignedBlocksPayload, VertexSignedPartKind,
