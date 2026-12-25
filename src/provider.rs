@@ -7,12 +7,13 @@ use std::{collections::BTreeMap, fmt, sync::Arc, time::Duration};
 use async_trait::async_trait;
 use oms_contracts::{
     CredentialScope, HttpBrokerRequest, LogicalCallId, ModelRequestOptions, ProjectionConstraints,
-    ProviderEvent, ProviderRequestPlan, ProviderTurnResult, ReplayMode, ServiceTier, TurnId,
+    ProviderEvent, ProviderRequestPlan, ProviderTurnResult, ReplayMode, TurnId,
 };
 use oms_provider_support::{
     ImagePayloadResolver, PreDeltaAttemptOutcome, PreDeltaRetryError, ProjectionOutline,
-    ResponseBody, RetryPolicy, RetryableHttpOutcome, classify_http_response, estimate_plan_tokens,
-    evaluate_empty_completion_retry, execute_pre_delta_with_retry,
+    ResponseBody, RetryPolicy, RetryableHttpOutcome, StreamHealConfig, ThinkingLoopConfig,
+    classify_http_response, estimate_plan_tokens, evaluate_empty_completion_retry,
+    execute_pre_delta_with_retry,
 };
 use oms_sdk::{CancelSignal, HttpCredentialBroker, Provider, SdkError};
 use tokio::sync::mpsc;
@@ -20,7 +21,7 @@ use tokio::sync::mpsc;
 use crate::{
     config::{
         Clock, EpochProvider, LogicalCallIdAllocator, PROVIDER_ID, PROVIDER_MODULE_ID,
-        StaticEpochProvider, SystemClock, VertexGeminiConfig, VertexServiceTier,
+        StaticEpochProvider, SystemClock, VertexGeminiConfig,
     },
     encode::{
         ContributionResolver, EncodeOptions, EncodedVertexRequest, effective_model,
@@ -28,10 +29,11 @@ use crate::{
     },
     error::{ERROR_FORMAT, VertexError},
     parse::{
-        EventSink, ParseContext, PreDeltaEventGate, VertexSseParser, parse_vertex_body_with_sink,
-        send_direct,
+        EventSink, ParseContext, PreDeltaEventGate, VertexSseParser, VertexStreamHooks,
+        parse_vertex_body_with_sink, send_direct,
     },
     replay::{InMemoryReplayPayloadStore, ReplayPayloadStore},
+    thinking::map_vertex_service_tier_header,
 };
 
 struct AttemptCommit {
@@ -58,17 +60,19 @@ pub struct VertexGeminiProvider {
     image_resolver: Option<Arc<dyn ImagePayloadResolver>>,
     replay_store: Arc<dyn ReplayPayloadStore>,
     logical_call_ids: LogicalCallIdAllocator,
+    stream_hooks: VertexStreamHooks,
 }
 
 #[expect(
     clippy::missing_fields_in_debug,
-    reason = "Debug exposes only the provider id and config; host handles and runtime state stay out"
+    reason = "Debug exposes only the provider id, config, and stream hooks; host handles and runtime state stay out"
 )]
 impl fmt::Debug for VertexGeminiProvider {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("VertexGeminiProvider")
             .field("provider_id", &PROVIDER_ID)
             .field("config", &self.config)
+            .field("stream_hooks", &self.stream_hooks)
             .finish()
     }
 }
@@ -90,6 +94,7 @@ impl VertexGeminiProvider {
             image_resolver: None,
             replay_store: Arc::new(InMemoryReplayPayloadStore::new()),
             logical_call_ids: LogicalCallIdAllocator::default(),
+            stream_hooks: VertexStreamHooks::default(),
         })
     }
 
@@ -136,9 +141,33 @@ impl VertexGeminiProvider {
         self
     }
 
+    /// Configure optional streaming hooks ([`oms_provider_support::StreamMarkupHealer`] and/or
+    /// [`oms_provider_support::ThinkingLoopDetector`]).
+    pub const fn with_stream_hooks(mut self, hooks: VertexStreamHooks) -> Self {
+        self.stream_hooks = hooks;
+        self
+    }
+
+    /// Enable [`oms_provider_support::StreamMarkupHealer`] with `config` on streamed responses.
+    pub const fn with_stream_heal_config(mut self, config: StreamHealConfig) -> Self {
+        self.stream_hooks.stream_heal = Some(config);
+        self
+    }
+
+    /// Enable [`oms_provider_support::ThinkingLoopDetector`] with `config` on streamed responses.
+    pub const fn with_thinking_loop_config(mut self, config: ThinkingLoopConfig) -> Self {
+        self.stream_hooks.thinking_loop = Some(config);
+        self
+    }
+
     /// Borrow the provider's immutable configuration.
     pub fn config(&self) -> &VertexGeminiConfig {
         &self.config
+    }
+
+    /// Return the active optional [`VertexStreamHooks`].
+    pub const fn stream_hooks(&self) -> VertexStreamHooks {
+        self.stream_hooks
     }
 
     /// Return the active bounded pre-delta [`RetryPolicy`].
@@ -169,7 +198,7 @@ impl VertexGeminiProvider {
     }
 
     /// Build the brokered [`HttpBrokerRequest`] applying additive [`ModelRequestOptions`]
-    /// (such as [`ServiceTier`] mapped onto `x-vertex-ai-llm-shared-request-type`).
+    /// (such as [`oms_contracts::ServiceTier`] mapped onto `x-vertex-ai-llm-shared-request-type`).
     ///
     /// Note on [`oms_contracts::CacheRetention`]: Vertex AI `generateContent` uses caller-owned
     /// `cachedContent` resource names (via [`VertexGeminiConfig::cached_content`]) plus automatic
@@ -199,15 +228,9 @@ impl VertexGeminiProvider {
             );
         }
 
-        let shared_request_type = match options.service_tier {
-            ServiceTier::Fast | ServiceTier::UltraFast => Some("priority"),
-            ServiceTier::Slow => Some("flex"),
-            ServiceTier::Default => match self.config.service_tier {
-                Some(VertexServiceTier::Priority) => Some("priority"),
-                Some(VertexServiceTier::Standard) | None => None,
-            },
-        };
-        if let Some(tier_header) = shared_request_type {
+        if let Some(tier_header) =
+            map_vertex_service_tier_header(options.service_tier, self.config.service_tier)
+        {
             headers.insert(
                 "x-vertex-ai-llm-shared-request-type".to_owned(),
                 tier_header.to_owned(),
@@ -409,7 +432,7 @@ impl VertexGeminiProvider {
         };
 
         let parse_result = if is_sse {
-            let mut parser = VertexSseParser::default();
+            let mut parser = VertexSseParser::with_hooks(self.stream_hooks);
             let mut stream_err: Option<VertexError> = None;
             loop {
                 match body.next_chunk().await {
@@ -453,6 +476,7 @@ impl VertexGeminiProvider {
                         &parse_ctx,
                         &self.logical_call_ids,
                         replay_store,
+                        self.stream_hooks,
                         &mut sink,
                     )
                     .await

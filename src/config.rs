@@ -5,7 +5,8 @@
 use std::collections::BTreeMap;
 
 use oms_contracts::{
-    ProviderAccountAffinity, RedirectPolicy, ReplayCompatibilityKey, SecretHandleId,
+    CacheRetention, EffortPolicy, ProviderAccountAffinity, RedirectPolicy, ReplayCompatibilityKey,
+    SecretHandleId, ThinkingEffort,
 };
 pub use oms_provider_support::{LogicalCallIdAllocator, RetryPolicy};
 pub use oms_sdk::{
@@ -130,6 +131,16 @@ pub struct VertexThinkingConfig {
 }
 
 impl VertexThinkingConfig {
+    /// Construct a thinking config that explicitly disables Gemini 2.5 thinking
+    /// (`thinkingBudget: 0`, `includeThoughts: false`).
+    pub const fn off() -> Self {
+        Self {
+            include_thoughts: false,
+            thinking_budget: Some(0),
+            thinking_level: None,
+        }
+    }
+
     /// Construct a thinking config requesting thought summaries with an explicit token budget.
     pub const fn with_budget(budget: u32) -> Self {
         Self {
@@ -146,6 +157,12 @@ impl VertexThinkingConfig {
             thinking_budget: None,
             thinking_level: Some(level),
         }
+    }
+
+    /// Override whether thought summary parts (`thought: true`) are included in responses.
+    pub const fn with_include_thoughts(mut self, include_thoughts: bool) -> Self {
+        self.include_thoughts = include_thoughts;
+        self
     }
 }
 
@@ -224,9 +241,16 @@ pub struct VertexGeminiConfig {
     /// Optional `generationConfig.maxOutputTokens`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<u32>,
-    /// Optional `generationConfig.thinkingConfig`.
+    /// Optional `generationConfig.thinkingConfig` override (takes precedence over `thinking_effort`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<VertexThinkingConfig>,
+    /// Optional model-aware [`EffortPolicy`] resolved dynamically into Gemini 2.5 integer
+    /// `thinkingBudget` (`off: 0`, effort-clamped budgets) or Gemini 3+ `thinkingLevel`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_effort: Option<EffortPolicy>,
+    /// Optional upper ceiling clamping [`Self::thinking_effort`] (e.g. for subagent effort caps).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_effort_ceiling: Option<ThinkingEffort>,
     /// Optional Vertex AI `safetySettings` entries.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub safety_settings: Vec<VertexSafetySetting>,
@@ -236,6 +260,10 @@ pub struct VertexGeminiConfig {
     /// Optional caller-owned Vertex context-cache resource name (`cachedContent`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cached_content: Option<String>,
+    /// Default prompt-cache retention hint when per-request `ModelRequestOptions::cache_retention`
+    /// is [`CacheRetention::Default`].
+    #[serde(default)]
+    pub cache_retention: CacheRetention,
     /// Optional Vertex request priority header control (`X-Vertex-AI-LLM-Shared-Request-Type: priority`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_tier: Option<VertexServiceTier>,
@@ -295,9 +323,12 @@ impl VertexGeminiConfig {
             system_instruction_override: None,
             max_output_tokens: None,
             thinking: None,
+            thinking_effort: None,
+            thinking_effort_ceiling: None,
             safety_settings: Vec::new(),
             labels: BTreeMap::new(),
             cached_content: None,
+            cache_retention: CacheRetention::Default,
             service_tier: None,
             redirect_policy: RedirectPolicy::DenyAll,
             timeout_ms: DEFAULT_TIMEOUT_MS,
@@ -351,6 +382,26 @@ impl VertexGeminiConfig {
         self
     }
 
+    /// Configure a model-aware persistent [`ThinkingEffort`] resolved into Gemini 2.5
+    /// `thinkingBudget` or Gemini 3+ `thinkingLevel` at encode time.
+    pub const fn with_thinking_effort(mut self, effort: ThinkingEffort) -> Self {
+        self.thinking_effort = Some(EffortPolicy::Persistent(effort));
+        self
+    }
+
+    /// Configure a model-aware [`EffortPolicy`] resolved into Gemini 2.5 `thinkingBudget` or
+    /// Gemini 3+ `thinkingLevel` at encode time.
+    pub const fn with_effort_policy(mut self, policy: EffortPolicy) -> Self {
+        self.thinking_effort = Some(policy);
+        self
+    }
+
+    /// Cap model-aware [`Self::thinking_effort`] resolution at `ceiling`.
+    pub const fn with_thinking_effort_ceiling(mut self, ceiling: ThinkingEffort) -> Self {
+        self.thinking_effort_ceiling = Some(ceiling);
+        self
+    }
+
     pub fn with_safety_settings(mut self, safety_settings: Vec<VertexSafetySetting>) -> Self {
         self.safety_settings = safety_settings;
         self
@@ -368,6 +419,13 @@ impl VertexGeminiConfig {
 
     pub fn with_cached_content(mut self, cached_content: impl Into<String>) -> Self {
         self.cached_content = Some(cached_content.into());
+        self
+    }
+
+    /// Set the default [`CacheRetention`] hint used when per-request options leave retention at
+    /// [`CacheRetention::Default`].
+    pub const fn with_cache_retention(mut self, cache_retention: CacheRetention) -> Self {
+        self.cache_retention = cache_retention;
         self
     }
 
@@ -408,6 +466,21 @@ impl VertexGeminiConfig {
 
         if let Some(ref quota_proj) = self.quota_project_id {
             let _ = validate_project_id(quota_proj)?;
+        }
+        if let Some(ref thinking) = self.thinking {
+            if thinking.thinking_budget.is_some() && thinking.thinking_level.is_some() {
+                return Err(VertexError::InvalidConfig(
+                    "thinkingConfig must not set both `thinking_budget` and `thinking_level`"
+                        .to_owned(),
+                ));
+            }
+        }
+        if let Some(ref cached) = self.cached_content {
+            if cached.trim().is_empty() || cached.bytes().any(|byte| byte < 0x20 || byte == 0x7F) {
+                return Err(VertexError::InvalidConfig(
+                    "cached_content must be non-empty without control characters".to_owned(),
+                ));
+            }
         }
         for (key, value) in &self.labels {
             if key.trim().is_empty() || key.contains('\r') || key.contains('\n') {

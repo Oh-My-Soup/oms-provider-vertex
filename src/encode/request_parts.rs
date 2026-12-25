@@ -7,7 +7,9 @@ use oms_provider_support::{
 };
 use serde_json::{Map, Value, json};
 
-use crate::{config::VertexGeminiConfig, error::VertexError};
+use crate::{
+    config::VertexGeminiConfig, error::VertexError, thinking::resolve_vertex_thinking_config,
+};
 
 /// Resolve and wire-encode a canonical [`ContentBlock::ImageRef`] into a native Vertex Gemini
 /// `{"inlineData": {"mimeType": ..., "data": ...}}` part object.
@@ -106,9 +108,11 @@ pub(super) fn encode_tool_outcome_with_images(
 }
 
 /// Build the Vertex Gemini `generationConfig` JSON object merging per-request
-/// [`ModelRequestOptions::sampling`] overrides with [`VertexGeminiConfig`] defaults.
+/// [`ModelRequestOptions::sampling`] overrides with [`VertexGeminiConfig`] defaults and
+/// model-aware Gemini 2.5 `thinkingBudget` / Gemini 3+ `thinkingLevel` resolution.
 pub(super) fn build_generation_config(
     config: &VertexGeminiConfig,
+    effective_model: &str,
     request_options: Option<&ModelRequestOptions>,
 ) -> Option<Value> {
     let sampling = request_options.and_then(|opts| opts.sampling.as_ref());
@@ -135,7 +139,19 @@ pub(super) fn build_generation_config(
     {
         cfg.insert("stopSequences".to_owned(), json!(stops));
     }
-    if let Some(ref thinking) = config.thinking {
+
+    let resolved_thinking = config.thinking.clone().or_else(|| {
+        config.thinking_effort.and_then(|policy| {
+            resolve_vertex_thinking_config(
+                effective_model,
+                policy,
+                None,
+                config.thinking_effort_ceiling,
+            )
+        })
+    });
+
+    if let Some(thinking) = resolved_thinking {
         let mut tc = Map::new();
         tc.insert(
             "includeThoughts".to_owned(),

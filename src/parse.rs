@@ -3,37 +3,40 @@
 //! `usageMetadata` extraction, and RFC-0001 B4 explicit/positional function-call correlation.
 
 mod event_gate;
+mod hooks;
 mod metadata;
 
-use std::collections::HashMap;
-
 use oms_contracts::{
-    ContentBlock, ContentDigest, ExecutionOwner, LogicalCallId, ModuleId,
-    PROVIDER_ATTACHMENT_VERSION, ProviderCallId, ProviderEvent, ProviderFinishReason,
-    ProviderTurnResult, ReplayAttachment, ReplayCompatibilityKey, ReplayMode, TokenUsage,
-    ToolCallSpec, TurnId,
+    ContentBlock, ContentDigest, ExecutionOwner, LogicalCallId, ProviderCallId, ProviderEvent,
+    ProviderFinishReason, ProviderTurnResult, ReplayCompatibilityKey, TokenUsage, ToolCallSpec,
+    TurnId,
 };
 pub use oms_provider_support::is_sse_response;
-use oms_provider_support::{SseDecoder, SseUtf8Error, scrub_error_label, scrub_error_message};
+use oms_provider_support::{
+    SseDecoder, SseUtf8Error, StreamHealChunk, scrub_error_label, scrub_error_message,
+};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 pub(crate) use self::event_gate::{EventSink, PreDeltaEventGate, send_direct};
-use self::metadata::{
-    determine_finish_reason, is_malformed_finish_reason, is_safety_or_refusal_finish_reason,
-    parse_usage_metadata,
+pub use self::hooks::VertexStreamHooks;
+use self::{
+    hooks::StreamHookState,
+    metadata::{
+        build_replay_attachments, determine_finish_reason, is_malformed_finish_reason,
+        is_safety_or_refusal_finish_reason, parse_usage_metadata, validate_function_call_batch,
+    },
 };
 use crate::{
-    config::{LogicalCallIdAllocator, PROVIDER_MODULE_ID},
+    config::LogicalCallIdAllocator,
     error::{ERROR_FORMAT, MalformedCorrelationKind, VertexError},
     replay::{
-        ReplayPayloadStore, VertexCallCorrelation, VertexCorrelationPayload,
-        VertexSignedBlocksPayload, VertexSignedPartKind, VertexSignedPartRecord,
-        store_verified_payload,
+        ReplayPayloadStore, VertexCallCorrelation, VertexSignedPartKind, VertexSignedPartRecord,
     },
 };
 
-/// Contextual metadata needed to mint durable [`ReplayAttachment`]s during Vertex response parsing.
+/// Contextual metadata needed to mint durable [`oms_contracts::ReplayAttachment`]s during Vertex
+/// response parsing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParseContext {
     pub turn_id: TurnId,
@@ -44,13 +47,13 @@ pub struct ParseContext {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum ExplicitIdField {
+pub(super) enum ExplicitIdField {
     Omitted,
     Explicit(String),
 }
 
 #[derive(Debug, Clone)]
-enum PartState {
+pub(super) enum PartState {
     Thought {
         text: String,
         thought_signature: Option<String>,
@@ -80,9 +83,17 @@ struct StreamAccumulator {
     parts: Vec<PartState>,
     next_call_ordinal: usize,
     seen_any_chunk: bool,
+    hooks: StreamHookState,
 }
 
 impl StreamAccumulator {
+    fn with_hooks(hooks: VertexStreamHooks) -> Self {
+        Self {
+            hooks: StreamHookState::from_hooks(hooks),
+            ..Self::default()
+        }
+    }
+
     /// Whether the last chunk of a reply has arrived.
     const fn has_end_marker(&self) -> bool {
         self.finish_reason.is_some() || self.prompt_block_reason.is_some()
@@ -104,6 +115,16 @@ pub struct VertexSseParser {
 impl VertexSseParser {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Construct a parser with optional [`VertexStreamHooks`] (`StreamMarkupHealer` and/or
+    /// `ThinkingLoopDetector`).
+    pub fn with_hooks(hooks: VertexStreamHooks) -> Self {
+        Self {
+            decoder: SseDecoder::default(),
+            acc: StreamAccumulator::with_hooks(hooks),
+            done: false,
+        }
     }
 
     /// Feed an arbitrary raw byte chunk into the parser.
@@ -208,7 +229,31 @@ where
     I: IntoIterator<Item = B>,
     B: AsRef<[u8]>,
 {
-    let mut parser = VertexSseParser::new();
+    parse_vertex_chunks_with_hooks(
+        chunks,
+        ctx,
+        id_alloc,
+        replay_store,
+        VertexStreamHooks::default(),
+        event_tx,
+    )
+    .await
+}
+
+/// Parse a Vertex AI Gemini SSE chunk iterator with optional [`VertexStreamHooks`].
+pub async fn parse_vertex_chunks_with_hooks<I, B>(
+    chunks: I,
+    ctx: &ParseContext,
+    id_alloc: &LogicalCallIdAllocator,
+    replay_store: Option<&dyn ReplayPayloadStore>,
+    hooks: VertexStreamHooks,
+    event_tx: &mpsc::Sender<ProviderEvent>,
+) -> Result<ProviderTurnResult, VertexError>
+where
+    I: IntoIterator<Item = B>,
+    B: AsRef<[u8]>,
+{
+    let mut parser = VertexSseParser::with_hooks(hooks);
     for chunk in chunks {
         if parser
             .push_chunk(chunk.as_ref(), ctx, id_alloc, event_tx)
@@ -229,6 +274,18 @@ pub async fn parse_vertex_stream(
     event_tx: &mpsc::Sender<ProviderEvent>,
 ) -> Result<ProviderTurnResult, VertexError> {
     parse_vertex_chunks([sse_bytes], ctx, id_alloc, replay_store, event_tx).await
+}
+
+/// Parse a complete Vertex AI Gemini SSE payload with optional [`VertexStreamHooks`].
+pub async fn parse_vertex_stream_with_hooks(
+    sse_bytes: &[u8],
+    ctx: &ParseContext,
+    id_alloc: &LogicalCallIdAllocator,
+    replay_store: Option<&dyn ReplayPayloadStore>,
+    hooks: VertexStreamHooks,
+    event_tx: &mpsc::Sender<ProviderEvent>,
+) -> Result<ProviderTurnResult, VertexError> {
+    parse_vertex_chunks_with_hooks([sse_bytes], ctx, id_alloc, replay_store, hooks, event_tx).await
 }
 
 async fn process_sse_data(
@@ -261,8 +318,28 @@ pub async fn parse_vertex_body(
     replay_store: Option<&dyn ReplayPayloadStore>,
     event_tx: &mpsc::Sender<ProviderEvent>,
 ) -> Result<ProviderTurnResult, VertexError> {
+    parse_vertex_body_with_hooks(
+        json_bytes,
+        ctx,
+        id_alloc,
+        replay_store,
+        VertexStreamHooks::default(),
+        event_tx,
+    )
+    .await
+}
+
+/// Parse a non-streaming Vertex AI Gemini JSON response with optional [`VertexStreamHooks`].
+pub async fn parse_vertex_body_with_hooks(
+    json_bytes: &[u8],
+    ctx: &ParseContext,
+    id_alloc: &LogicalCallIdAllocator,
+    replay_store: Option<&dyn ReplayPayloadStore>,
+    hooks: VertexStreamHooks,
+    event_tx: &mpsc::Sender<ProviderEvent>,
+) -> Result<ProviderTurnResult, VertexError> {
     let mut sink = EventSink::Direct(event_tx);
-    parse_vertex_body_with_sink(json_bytes, ctx, id_alloc, replay_store, &mut sink).await
+    parse_vertex_body_with_sink(json_bytes, ctx, id_alloc, replay_store, hooks, &mut sink).await
 }
 
 pub(crate) async fn parse_vertex_body_with_sink(
@@ -270,13 +347,14 @@ pub(crate) async fn parse_vertex_body_with_sink(
     ctx: &ParseContext,
     id_alloc: &LogicalCallIdAllocator,
     replay_store: Option<&dyn ReplayPayloadStore>,
+    hooks: VertexStreamHooks,
     sink: &mut EventSink<'_>,
 ) -> Result<ProviderTurnResult, VertexError> {
     let payload: Value = serde_json::from_slice(json_bytes).map_err(|error| {
         VertexError::MalformedResponse(format!("invalid Vertex JSON response body: {error}"))
     })?;
 
-    let mut acc = StreamAccumulator::default();
+    let mut acc = StreamAccumulator::with_hooks(hooks);
     match &payload {
         Value::Object(_) => {
             ingest_chunk(&mut acc, &payload, ctx, id_alloc, sink).await?;
@@ -389,6 +467,8 @@ async fn ingest_part(
         .map(ToOwned::to_owned);
 
     if let Some(fc) = part.get("functionCall") {
+        flush_healer_into_parts(acc, sink).await?;
+
         let logical_call_id = id_alloc.allocate()?;
         let call_ordinal = acc.next_call_ordinal;
         acc.next_call_ordinal += 1;
@@ -434,7 +514,10 @@ async fn ingest_part(
 
     let is_thought = part.get("thought").and_then(Value::as_bool) == Some(true);
     if is_thought {
+        flush_healer_into_parts(acc, sink).await?;
+
         let piece = part.get("text").and_then(Value::as_str).unwrap_or("");
+        acc.hooks.inspect_thinking(piece)?;
         if !piece.is_empty() {
             sink.emit(ProviderEvent::ReasoningDelta {
                 delta: piece.to_owned(),
@@ -442,75 +525,150 @@ async fn ingest_part(
             .await?;
         }
 
-        let can_coalesce = allow_coalesce
-            && matches!(
-                acc.parts.last(),
-                Some(PartState::Thought {
-                    thought_signature: existing_sig,
-                    ..
-                }) if existing_sig.is_none() || existing_sig == &thought_sig
-            );
-
-        if can_coalesce {
-            if let Some(PartState::Thought {
-                text,
-                thought_signature,
-            }) = acc.parts.last_mut()
-            {
-                text.push_str(piece);
-                if let Some(sig) = thought_sig {
-                    *thought_signature = Some(sig);
-                }
-            }
-        } else {
-            acc.parts.push(PartState::Thought {
-                text: piece.to_owned(),
-                thought_signature: thought_sig,
-            });
-        }
+        append_thought_part(&mut acc.parts, piece, thought_sig, allow_coalesce);
         return Ok(());
     }
 
     if let Some(piece) = part.get("text").and_then(Value::as_str) {
+        if acc.hooks.has_healer() {
+            if piece.is_empty() {
+                flush_healer_into_parts(acc, sink).await?;
+                if let Some(sig) = thought_sig {
+                    append_text_part(&mut acc.parts, "", Some(sig), allow_coalesce);
+                }
+            } else if let Some(healed) = acc.hooks.push_text(piece)? {
+                let effective_sig = if healed.text_delta.is_empty() {
+                    if let Some(sig) = thought_sig {
+                        acc.hooks.stash_text_signature(sig);
+                    }
+                    None
+                } else {
+                    thought_sig.or_else(|| acc.hooks.take_pending_text_signature())
+                };
+                emit_healed_chunk(acc, healed, effective_sig, allow_coalesce, sink).await?;
+            }
+            return Ok(());
+        }
+
         if !piece.is_empty() {
             sink.emit(ProviderEvent::TextDelta {
                 delta: piece.to_owned(),
             })
             .await?;
         }
-
-        let can_coalesce = allow_coalesce
-            && matches!(
-                acc.parts.last(),
-                Some(PartState::Text {
-                    thought_signature: existing_sig,
-                    ..
-                }) if existing_sig.is_none() || existing_sig == &thought_sig
-            );
-        if can_coalesce {
-            if let Some(PartState::Text {
-                text,
-                thought_signature,
-            }) = acc.parts.last_mut()
-            {
-                text.push_str(piece);
-                if let Some(sig) = thought_sig {
-                    *thought_signature = Some(sig);
-                }
-            }
-        } else if !piece.is_empty() || thought_sig.is_some() {
-            acc.parts.push(PartState::Text {
-                text: piece.to_owned(),
-                thought_signature: thought_sig,
-            });
-        }
+        append_text_part(&mut acc.parts, piece, thought_sig, allow_coalesce);
     }
 
     Ok(())
 }
 
+fn append_thought_part(
+    parts: &mut Vec<PartState>,
+    piece: &str,
+    thought_sig: Option<String>,
+    allow_coalesce: bool,
+) {
+    let can_coalesce = allow_coalesce
+        && matches!(
+            parts.last(),
+            Some(PartState::Thought {
+                thought_signature: existing_sig,
+                ..
+            }) if existing_sig.is_none() || existing_sig == &thought_sig
+        );
+
+    if can_coalesce {
+        if let Some(PartState::Thought {
+            text,
+            thought_signature,
+        }) = parts.last_mut()
+        {
+            text.push_str(piece);
+            if let Some(sig) = thought_sig {
+                *thought_signature = Some(sig);
+            }
+        }
+    } else {
+        parts.push(PartState::Thought {
+            text: piece.to_owned(),
+            thought_signature: thought_sig,
+        });
+    }
+}
+
+fn append_text_part(
+    parts: &mut Vec<PartState>,
+    piece: &str,
+    thought_sig: Option<String>,
+    allow_coalesce: bool,
+) {
+    let can_coalesce = allow_coalesce
+        && matches!(
+            parts.last(),
+            Some(PartState::Text {
+                thought_signature: existing_sig,
+                ..
+            }) if existing_sig.is_none() || existing_sig == &thought_sig
+        );
+
+    if can_coalesce {
+        if let Some(PartState::Text {
+            text,
+            thought_signature,
+        }) = parts.last_mut()
+        {
+            text.push_str(piece);
+            if let Some(sig) = thought_sig {
+                *thought_signature = Some(sig);
+            }
+        }
+    } else if !piece.is_empty() || thought_sig.is_some() {
+        parts.push(PartState::Text {
+            text: piece.to_owned(),
+            thought_signature: thought_sig,
+        });
+    }
+}
+
+async fn emit_healed_chunk(
+    acc: &mut StreamAccumulator,
+    healed: StreamHealChunk,
+    text_sig: Option<String>,
+    allow_coalesce: bool,
+    sink: &mut EventSink<'_>,
+) -> Result<(), VertexError> {
+    if !healed.thinking_delta.is_empty() {
+        sink.emit(ProviderEvent::ReasoningDelta {
+            delta: healed.thinking_delta.clone(),
+        })
+        .await?;
+        append_thought_part(&mut acc.parts, &healed.thinking_delta, None, true);
+    }
+    if !healed.text_delta.is_empty() || text_sig.is_some() {
+        if !healed.text_delta.is_empty() {
+            sink.emit(ProviderEvent::TextDelta {
+                delta: healed.text_delta.clone(),
+            })
+            .await?;
+        }
+        append_text_part(&mut acc.parts, &healed.text_delta, text_sig, allow_coalesce);
+    }
+    Ok(())
+}
+
+async fn flush_healer_into_parts(
+    acc: &mut StreamAccumulator,
+    sink: &mut EventSink<'_>,
+) -> Result<(), VertexError> {
+    if let Some(tail) = acc.hooks.flush_healer()? {
+        let pending_sig = acc.hooks.take_pending_text_signature();
+        emit_healed_chunk(acc, tail, pending_sig, true, sink).await?;
+    }
+    Ok(())
+}
+
 async fn finalize_turn(
-    acc: StreamAccumulator,
+    mut acc: StreamAccumulator,
     ctx: &ParseContext,
     replay_store: Option<&dyn ReplayPayloadStore>,
     sink: &mut EventSink<'_>,
@@ -582,6 +740,14 @@ async fn finalize_turn(
             sink.emit(ProviderEvent::Completed(result.clone())).await?;
             return Ok(result);
         }
+    }
+
+    // Flush optional StreamMarkupHealer & ThinkingLoopDetector hooks on clean EOF.
+    if let Some(tail) = acc.hooks.finish()? {
+        let pending_sig = acc.hooks.take_pending_text_signature();
+        emit_healed_chunk(&mut acc, tail, pending_sig, true, sink).await?;
+    } else if let Some(pending_sig) = acc.hooks.take_pending_text_signature() {
+        append_text_part(&mut acc.parts, "", Some(pending_sig), true);
     }
 
     // RFC-0001 B4: Validate all `functionCall` parts BEFORE emitting ToolCallProposed / Completed.
@@ -741,155 +907,6 @@ async fn finalize_turn(
 
     sink.emit(ProviderEvent::Completed(result.clone())).await?;
     Ok(result)
-}
-
-fn validate_function_call_batch(parts: &[PartState]) -> Result<(), VertexError> {
-    let mut explicit_id_order: Vec<String> = Vec::new();
-    let mut logical_ids_by_explicit: HashMap<String, Vec<LogicalCallId>> = HashMap::new();
-
-    for part in parts {
-        let PartState::FunctionCall {
-            logical_call_id,
-            raw_name,
-            explicit_id,
-            ..
-        } = part
-        else {
-            continue;
-        };
-
-        if raw_name.trim().is_empty() {
-            return Err(VertexError::MalformedNativeCorrelation {
-                kind: MalformedCorrelationKind::MissingOrEmptyFunctionName,
-                logical_call_ids: vec![*logical_call_id],
-                native_call_id: match explicit_id {
-                    ExplicitIdField::Explicit(id) if !id.trim().is_empty() => {
-                        Some(scrub_error_label(id.trim()))
-                    }
-                    _ => None,
-                },
-                detail: format!(
-                    "functionCall ({logical_call_id}) missing or empty function name; batch rejected before execution"
-                ),
-            });
-        }
-
-        if let ExplicitIdField::Explicit(raw_id) = explicit_id {
-            let trimmed = raw_id.trim();
-            if trimmed.is_empty() {
-                return Err(VertexError::MalformedNativeCorrelation {
-                    kind: MalformedCorrelationKind::EmptyExplicitCallId,
-                    logical_call_ids: vec![*logical_call_id],
-                    native_call_id: None,
-                    detail: format!(
-                        "functionCall `{}` ({logical_call_id}) supplied empty explicit id; batch rejected before execution",
-                        scrub_error_label(raw_name)
-                    ),
-                });
-            }
-            if let Err(err) = ProviderCallId::new(trimmed) {
-                return Err(VertexError::MalformedNativeCorrelation {
-                    kind: MalformedCorrelationKind::EmptyExplicitCallId,
-                    logical_call_ids: vec![*logical_call_id],
-                    native_call_id: Some(scrub_error_label(trimmed)),
-                    detail: format!(
-                        "functionCall `{}` ({logical_call_id}) supplied invalid explicit id: {err}",
-                        scrub_error_label(raw_name)
-                    ),
-                });
-            }
-
-            let entry = logical_ids_by_explicit
-                .entry(trimmed.to_owned())
-                .or_insert_with(|| {
-                    explicit_id_order.push(trimmed.to_owned());
-                    Vec::new()
-                });
-            entry.push(*logical_call_id);
-        }
-    }
-
-    for native_id in explicit_id_order {
-        if let Some(logical_ids) = logical_ids_by_explicit.get(&native_id) {
-            if logical_ids.len() > 1 {
-                return Err(VertexError::MalformedNativeCorrelation {
-                    kind: MalformedCorrelationKind::DuplicateExplicitCallId,
-                    logical_call_ids: logical_ids.clone(),
-                    native_call_id: Some(scrub_error_label(&native_id)),
-                    detail: format!(
-                        "duplicate explicit Vertex functionCall.id `{}` across {} calls ({:?}); batch rejected before execution",
-                        scrub_error_label(&native_id),
-                        logical_ids.len(),
-                        logical_ids
-                    ),
-                });
-            }
-        }
-    }
-
-    Ok(())
-}
-
-fn build_replay_attachments(
-    ctx: &ParseContext,
-    response_id: Option<&str>,
-    signed_parts: Vec<VertexSignedPartRecord>,
-    correlations: Vec<VertexCallCorrelation>,
-    replay_store: Option<&dyn ReplayPayloadStore>,
-) -> Result<Vec<ReplayAttachment>, VertexError> {
-    let owner = ModuleId::new(PROVIDER_MODULE_ID)?;
-    let format_version = semver::Version::parse(PROVIDER_ATTACHMENT_VERSION)
-        .unwrap_or_else(|_| semver::Version::new(0, 1, 0));
-
-    let mut attachments = Vec::new();
-
-    if !signed_parts.is_empty() {
-        let payload = VertexSignedBlocksPayload {
-            response_id: response_id.map(ToOwned::to_owned),
-            turn_id: ctx.turn_id,
-            covered_entries: ctx.covered_entries.clone(),
-            parts: signed_parts,
-        };
-        let bytes =
-            serde_json::to_vec(&payload).map_err(|error| VertexError::Json(error.to_string()))?;
-        let payload_ref = store_verified_payload(replay_store, bytes)?;
-
-        attachments.push(ReplayAttachment {
-            owner: owner.clone(),
-            format_version: format_version.clone(),
-            scope: format!("turn:{}:thought_signatures", ctx.turn_id.as_u64()),
-            covered_entries: ctx.covered_entries.clone(),
-            base_projection_digest: ctx.base_projection_digest.clone(),
-            compatibility_key: ctx.compatibility_key.clone(),
-            payload_ref,
-            replay_mode: ReplayMode::SignedBlock,
-        });
-    }
-
-    if !correlations.is_empty() {
-        let payload = VertexCorrelationPayload {
-            response_id: response_id.map(ToOwned::to_owned),
-            turn_id: ctx.turn_id,
-            covered_entries: ctx.covered_entries.clone(),
-            correlations,
-        };
-        let bytes =
-            serde_json::to_vec(&payload).map_err(|error| VertexError::Json(error.to_string()))?;
-        let payload_ref = store_verified_payload(replay_store, bytes)?;
-
-        attachments.push(ReplayAttachment {
-            owner,
-            format_version,
-            scope: format!("turn:{}:correlation_metadata", ctx.turn_id.as_u64()),
-            covered_entries: ctx.covered_entries.clone(),
-            base_projection_digest: ctx.base_projection_digest.clone(),
-            compatibility_key: ctx.compatibility_key.clone(),
-            payload_ref,
-            replay_mode: ReplayMode::CorrelationMetadata,
-        });
-    }
-
-    Ok(attachments)
 }
 
 async fn ensure_acknowledged(
