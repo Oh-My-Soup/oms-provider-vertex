@@ -46,7 +46,9 @@ use oms_provider_vertex::{
     resolve_vertex_thinking_config, sign_service_account_jwt,
 };
 use oms_sdk::{HttpCredentialBroker, Provider, SdkError};
-use oms_security_runtime::{LiveEpochFence, ScopedHttpCredentialBroker, StreamingLiteralRedactor};
+use oms_security_runtime::{
+    LiveEpochFence, ProtectedSecret, ScopedHttpCredentialBroker, StreamingLiteralRedactor,
+};
 use pkcs8::{EncodePrivateKey as _, LineEnding};
 use rand::{SeedableRng as _, rngs::StdRng};
 use rsa::{
@@ -1279,7 +1281,21 @@ async fn auth_types_and_errors_redact_all_secrets_in_debug_display_and_diagnosti
     let client_secret = "GOCSPX-TOP_SECRET_CLIENT_NEVER_LOG";
     let refresh_secret = "1//TOP_SECRET_REFRESH_NEVER_LOG";
 
-    let env = Arc::new(MapVertexEnv::new().with_var("GOOGLE_OAUTH_ACCESS_TOKEN", bearer_secret));
+    let alias_secret = "ya29.TOP_SECRET_ALIAS_VALUE_NEVER_LOG";
+    let env = Arc::new(
+        MapVertexEnv::new()
+            .with_var("GOOGLE_OAUTH_ACCESS_TOKEN", bearer_secret)
+            .with_var("VERTEX_ACCESS_TOKEN", alias_secret),
+    );
+    let env_dbg = format!("{env:?}");
+    assert!(
+        env_dbg.contains("GOOGLE_OAUTH_ACCESS_TOKEN") && env_dbg.contains("VERTEX_ACCESS_TOKEN"),
+        "MapVertexEnv Debug should retain key names: {env_dbg}"
+    );
+    assert!(
+        !env_dbg.contains(bearer_secret) && !env_dbg.contains(alias_secret),
+        "MapVertexEnv Debug must redact stored bearer tokens: {env_dbg}"
+    );
     let chain = VertexAuthChain::new(
         env,
         Arc::new(MockAuthTransport::returning(Err(VertexError::Auth(
@@ -2641,5 +2657,539 @@ async fn credentials_validation_rejects_non_ascii_bearer_tokens_and_scrubs_unkno
         err_str.len() < 300,
         "unknown ADC type error must be bounded via scrub_error_label (len={}): {err_str}",
         err_str.len()
+    );
+}
+
+#[tokio::test]
+async fn oauth_error_excerpts_scrub_raw_form_urlencoded_and_redactor_secrets_before_truncation() {
+    let dir = TempDir::new().expect("tempdir");
+    let adc_path = dir.path().join("adc-scrub.json");
+
+    let client_secret = "GOCSPX-CLIENT_SECRET+with/slash=eq";
+    let refresh_token = "1//0gGCP_REFRESH_SECRET_ALPHA/beta+gamma=delta";
+    let encoded_client_secret: String =
+        form_urlencoded::byte_serialize(client_secret.as_bytes()).collect();
+    let encoded_refresh_token: String =
+        form_urlencoded::byte_serialize(refresh_token.as_bytes()).collect();
+    let lowercase_encoded_refresh = encoded_refresh_token
+        .replace("%2F", "%2f")
+        .replace("%2B", "%2b")
+        .replace("%3D", "%3d");
+    let session_secret = "CUSTOM_SESSION_SECRET_MARKER_XYZ";
+
+    std::fs::write(
+        &adc_path,
+        json!({
+            "type": "authorized_user",
+            "client_id": "public-cid",
+            "client_secret": client_secret,
+            "refresh_token": refresh_token
+        })
+        .to_string(),
+    )
+    .expect("write adc");
+
+    let shared_redactor = StreamingLiteralRedactor::with_default_limit(vec![ProtectedSecret::new(
+        "session_custom",
+        session_secret,
+        b"[REDACTED]".to_vec(),
+    )])
+    .expect("build redactor");
+
+    // Case A: form-urlencoded (uppercase and lowercase hex) client_secret and refresh_token inside
+    // an error excerpt are completely redacted.
+    let body_encoded_short = format!(
+        "invalid_grant: client_secret={encoded_client_secret}&refresh_token={encoded_refresh_token} lower={lowercase_encoded_refresh}"
+    );
+    let chain_short = VertexAuthChain::new(
+        Arc::new(MapVertexEnv::new()),
+        Arc::new(MockAuthTransport::returning(Ok(VertexAuthHttpResponse {
+            status: 400,
+            headers: BTreeMap::new(),
+            body: Zeroizing::new(body_encoded_short.into_bytes()),
+        }))),
+        Arc::new(ProcessCommandRunner),
+        Arc::new(SystemClock),
+        VertexAuthChainOptions::new().with_adc_file_override(&adc_path),
+    )
+    .with_secret_redactor(shared_redactor.clone());
+    let err_short = chain_short.resolve().await.unwrap_err().to_string();
+    for forbidden in [
+        client_secret,
+        refresh_token,
+        &encoded_client_secret,
+        &encoded_refresh_token,
+        &lowercase_encoded_refresh,
+        "CLIENT_SECRET",
+        "GCP_REFRESH_SECRET_ALPHA",
+        "1%2F%2F",
+        "1%2f%2f",
+    ] {
+        assert!(
+            !err_short.contains(forbidden),
+            "encoded OAuth error must not leak `{forbidden}`: {err_short}"
+        );
+    }
+
+    // Verify form-urlencoded refresh token was also registered into the shared session redactor.
+    let redacted_probe =
+        String::from_utf8(shared_redactor.redact_bytes(encoded_refresh_token.as_bytes()))
+            .expect("utf8");
+    assert_eq!(redacted_probe, "[REDACTED]");
+
+    // Case B: percent-encoded refresh_token straddling the truncation boundary cannot split and
+    // leak a partial prefix (e.g. `1%2F%2F0g...`).
+    let boundary_padding = "pad ".repeat(121); // 484 bytes -> token starts at byte 498 and straddles 512
+    let body_boundary_encoded = format!(
+        "{boundary_padding}refresh_token={encoded_refresh_token} trailing_context_beyond_limit"
+    );
+    let chain_boundary_encoded = VertexAuthChain::new(
+        Arc::new(MapVertexEnv::new()),
+        Arc::new(MockAuthTransport::returning(Ok(VertexAuthHttpResponse {
+            status: 400,
+            headers: BTreeMap::new(),
+            body: Zeroizing::new(body_boundary_encoded.into_bytes()),
+        }))),
+        Arc::new(ProcessCommandRunner),
+        Arc::new(SystemClock),
+        VertexAuthChainOptions::new().with_adc_file_override(&adc_path),
+    );
+    let err_boundary_encoded = chain_boundary_encoded
+        .resolve()
+        .await
+        .unwrap_err()
+        .to_string();
+    for forbidden in [
+        "1%2F%2F",
+        "0gGCP_REFRESH",
+        "GCP_REFRESH_SECRET_ALPHA",
+        "beta%2Bgamma",
+    ] {
+        assert!(
+            !err_boundary_encoded.contains(forbidden),
+            "boundary-straddling form-urlencoded refresh_token leaked `{forbidden}`: {err_boundary_encoded}"
+        );
+    }
+    assert!(
+        err_boundary_encoded.contains("refresh_token=[REDACTED]"),
+        "expected redaction marker preserved before truncation: {err_boundary_encoded}"
+    );
+
+    // Even when the replacement marker itself lands right on byte 510, zero secret bytes leak.
+    let tight_padding = "pad ".repeat(124);
+    let body_tight_encoded = format!("{tight_padding}refresh_token={encoded_refresh_token}");
+    let chain_tight_encoded = VertexAuthChain::new(
+        Arc::new(MapVertexEnv::new()),
+        Arc::new(MockAuthTransport::returning(Ok(VertexAuthHttpResponse {
+            status: 400,
+            headers: BTreeMap::new(),
+            body: Zeroizing::new(body_tight_encoded.into_bytes()),
+        }))),
+        Arc::new(ProcessCommandRunner),
+        Arc::new(SystemClock),
+        VertexAuthChainOptions::new().with_adc_file_override(&adc_path),
+    );
+    let err_tight_encoded = chain_tight_encoded.resolve().await.unwrap_err().to_string();
+    for forbidden in ["1%2F", "0gGCP", "GCP_REFRESH_SECRET_ALPHA"] {
+        assert!(
+            !err_tight_encoded.contains(forbidden),
+            "tight boundary-straddling form-urlencoded refresh_token leaked `{forbidden}`: {err_tight_encoded}"
+        );
+    }
+
+    // Case C: raw client_secret and custom session redactor secret straddling the truncation
+    // boundary are both scrubbed BEFORE truncation.
+    let body_boundary_redactor =
+        format!("{boundary_padding}secret={session_secret} raw={client_secret}");
+    let chain_boundary_redactor = VertexAuthChain::new(
+        Arc::new(MapVertexEnv::new()),
+        Arc::new(MockAuthTransport::returning(Ok(VertexAuthHttpResponse {
+            status: 400,
+            headers: BTreeMap::new(),
+            body: Zeroizing::new(body_boundary_redactor.into_bytes()),
+        }))),
+        Arc::new(ProcessCommandRunner),
+        Arc::new(SystemClock),
+        VertexAuthChainOptions::new().with_adc_file_override(&adc_path),
+    )
+    .with_secret_redactor(shared_redactor.clone());
+    let err_boundary_redactor = chain_boundary_redactor
+        .resolve()
+        .await
+        .unwrap_err()
+        .to_string();
+    for forbidden in [
+        session_secret,
+        "CUSTOM_SESSION_SECRET",
+        client_secret,
+        "GOCSPX-CLIENT",
+    ] {
+        assert!(
+            !err_boundary_redactor.contains(forbidden),
+            "boundary-straddling redactor/raw secret leaked `{forbidden}`: {err_boundary_redactor}"
+        );
+    }
+
+    // Case D: GCE metadata non-2xx body also applies the session redactor before truncation.
+    let empty_home = TempDir::new().expect("empty home");
+    let body_meta = format!("{boundary_padding}leaked={session_secret}");
+    let chain_meta = VertexAuthChain::new(
+        Arc::new(MapVertexEnv::new().with_home_dir(empty_home.path())),
+        Arc::new(MockAuthTransport::returning(Ok(VertexAuthHttpResponse {
+            status: 500,
+            headers: BTreeMap::new(),
+            body: Zeroizing::new(body_meta.into_bytes()),
+        }))),
+        Arc::new(ProcessCommandRunner),
+        Arc::new(SystemClock),
+        VertexAuthChainOptions::new().with_allow_gce_metadata(true),
+    )
+    .with_secret_redactor(shared_redactor);
+    let err_meta = chain_meta.resolve().await.unwrap_err().to_string();
+    assert!(
+        !err_meta.contains("CUSTOM_SESSION_SECRET"),
+        "GCE metadata error leaked session secret: {err_meta}"
+    );
+}
+
+#[tokio::test]
+async fn stream_markup_healer_keeps_earlier_thinking_signature_separate_from_unsigned_visible_text_and_coalesces_trailing_signature()
+ {
+    let config = VertexGeminiConfig::new(
+        "gcp-sig-sep",
+        VertexLocation::Global,
+        "gemini-2.5-pro",
+        ProviderAccountAffinity::new("acct-sig-sep").unwrap(),
+        SecretHandleId::new("vertex-sig-sep-handle").unwrap(),
+    );
+    let ctx = ParseContext {
+        turn_id: TurnId::new(1),
+        covered_entries: vec![1],
+        base_projection_digest: ContentDigest::sha256_of(b"sig-sep-ctx"),
+        compatibility_key: config.compatibility_key(),
+        now_unix_ms: SystemClock.now_unix_ms(),
+    };
+    let hooks = VertexStreamHooks::new().with_stream_heal(Some(StreamHealConfig::default()));
+
+    // Case A: Signed thinking-only chunk followed by an UNSIGNED visible chunk must keep
+    // SIG_THINK on its own empty signed part and leave the visible text unsigned.
+    let frames_unsigned = [
+        json!({
+            "responseId": "vtx_sig_sep_unsigned",
+            "candidates": [{
+                "content": { "role": "model", "parts": [{ "text": "<think>private reasoning</think>", "thoughtSignature": "SIG_THINK" }] }
+            }]
+        }),
+        json!({
+            "responseId": "vtx_sig_sep_unsigned",
+            "candidates": [{
+                "content": { "role": "model", "parts": [{ "text": "Visible answer" }] },
+                "finishReason": "STOP"
+            }]
+        }),
+    ];
+    let sse_unsigned: Vec<Vec<u8>> = frames_unsigned
+        .iter()
+        .map(|frame| format!("data: {frame}\n\n").into_bytes())
+        .collect();
+
+    let store_unsigned = InMemoryReplayPayloadStore::new();
+    let (tx_u, rx_u) = mpsc::channel(32);
+    let res_unsigned = parse_vertex_chunks_with_hooks(
+        sse_unsigned,
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        Some(&store_unsigned),
+        hooks,
+        &tx_u,
+    )
+    .await
+    .expect("unsigned visible text after signed thinking succeeds");
+    drop(tx_u);
+    let _ = drain_events(rx_u).await;
+
+    assert_eq!(
+        res_unsigned.assistant_content,
+        vec![
+            ContentBlock::Reasoning {
+                text: "private reasoning".to_owned(),
+                signature: None,
+            },
+            ContentBlock::Text {
+                text: "Visible answer".to_owned(),
+            },
+        ]
+    );
+    let raw_signed_u = load_verified_payload(
+        &store_unsigned,
+        &res_unsigned.replay_attachments[0].payload_ref,
+    )
+    .expect("load payload")
+    .expect("payload present");
+    let signed_u: VertexSignedBlocksPayload =
+        serde_json::from_slice(&raw_signed_u).expect("decode signed payload");
+    let records_u: Vec<(usize, &str, Option<&str>, VertexSignedPartKind)> = signed_u
+        .parts
+        .iter()
+        .map(|rec| {
+            (
+                rec.part_index,
+                rec.thought_signature.as_str(),
+                rec.text.as_deref(),
+                rec.kind,
+            )
+        })
+        .collect();
+    assert_eq!(
+        records_u,
+        vec![(0, "SIG_THINK", Some(""), VertexSignedPartKind::Text)]
+    );
+
+    let mut replay_plan_u = user_plan("gemini-2.5-pro", "follow up");
+    replay_plan_u.messages.push(CanonicalMessage {
+        entry_id: 2,
+        parent_entry_id: Some(1),
+        turn_id: TurnId::new(1),
+        role: MessageRole::Assistant,
+        content: res_unsigned.assistant_content.clone(),
+        created_at_unix_ms: 1_700_800_000_100,
+        injection_receipts: Vec::new(),
+    });
+    replay_plan_u.messages.push(CanonicalMessage {
+        entry_id: 3,
+        parent_entry_id: Some(2),
+        turn_id: TurnId::new(2),
+        role: MessageRole::User,
+        content: vec![ContentBlock::Text {
+            text: "continue".to_owned(),
+        }],
+        created_at_unix_ms: 1_700_800_000_200,
+        injection_receipts: Vec::new(),
+    });
+    replay_plan_u.replay_attachments = res_unsigned.replay_attachments.clone();
+    let encoded_u = encode_vertex_request_with_options(
+        &config,
+        &replay_plan_u,
+        &EncodeOptions::new().with_replay_store(&store_unsigned),
+    )
+    .expect("encode replay");
+    assert_eq!(
+        encoded_u.body["contents"][1]["parts"],
+        json!([
+            { "text": "", "thoughtSignature": "SIG_THINK" },
+            { "text": "Visible answer" }
+        ])
+    );
+
+    // Case B: Signed thinking chunk -> unsigned visible chunk -> trailing empty signed chunk
+    // (`SIG_NEXT`) must keep `SIG_THINK` separate AND coalesce `SIG_NEXT` onto `"Visible answer"`.
+    let frames_trailing = [
+        json!({
+            "responseId": "vtx_sig_sep_trailing",
+            "candidates": [{
+                "content": { "role": "model", "parts": [{ "text": "<think>private reasoning</think>", "thoughtSignature": "SIG_THINK" }] }
+            }]
+        }),
+        json!({
+            "responseId": "vtx_sig_sep_trailing",
+            "candidates": [{
+                "content": { "role": "model", "parts": [{ "text": "Visible answer" }] }
+            }]
+        }),
+        json!({
+            "responseId": "vtx_sig_sep_trailing",
+            "candidates": [{
+                "content": { "role": "model", "parts": [{ "text": "", "thoughtSignature": "SIG_NEXT" }] },
+                "finishReason": "STOP"
+            }]
+        }),
+    ];
+    let sse_trailing: Vec<Vec<u8>> = frames_trailing
+        .iter()
+        .map(|frame| format!("data: {frame}\n\n").into_bytes())
+        .collect();
+
+    let store_trailing = InMemoryReplayPayloadStore::new();
+    let (tx_t, rx_t) = mpsc::channel(32);
+    let res_trailing = parse_vertex_chunks_with_hooks(
+        sse_trailing,
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        Some(&store_trailing),
+        hooks,
+        &tx_t,
+    )
+    .await
+    .expect("trailing signature after unsigned visible text succeeds");
+    drop(tx_t);
+    let _ = drain_events(rx_t).await;
+
+    let raw_signed_t = load_verified_payload(
+        &store_trailing,
+        &res_trailing.replay_attachments[0].payload_ref,
+    )
+    .expect("load trailing payload")
+    .expect("trailing payload present");
+    let signed_t: VertexSignedBlocksPayload =
+        serde_json::from_slice(&raw_signed_t).expect("decode trailing signed payload");
+    let records_t: Vec<(usize, &str, Option<&str>, VertexSignedPartKind)> = signed_t
+        .parts
+        .iter()
+        .map(|rec| {
+            (
+                rec.part_index,
+                rec.thought_signature.as_str(),
+                rec.text.as_deref(),
+                rec.kind,
+            )
+        })
+        .collect();
+    assert_eq!(
+        records_t,
+        vec![
+            (0, "SIG_THINK", Some(""), VertexSignedPartKind::Text),
+            (
+                1,
+                "SIG_NEXT",
+                Some("Visible answer"),
+                VertexSignedPartKind::Text
+            ),
+        ]
+    );
+
+    let mut replay_plan_t = user_plan("gemini-2.5-pro", "follow up");
+    replay_plan_t.messages.push(CanonicalMessage {
+        entry_id: 2,
+        parent_entry_id: Some(1),
+        turn_id: TurnId::new(1),
+        role: MessageRole::Assistant,
+        content: res_trailing.assistant_content.clone(),
+        created_at_unix_ms: 1_700_800_000_100,
+        injection_receipts: Vec::new(),
+    });
+    replay_plan_t.messages.push(CanonicalMessage {
+        entry_id: 3,
+        parent_entry_id: Some(2),
+        turn_id: TurnId::new(2),
+        role: MessageRole::User,
+        content: vec![ContentBlock::Text {
+            text: "continue".to_owned(),
+        }],
+        created_at_unix_ms: 1_700_800_000_200,
+        injection_receipts: Vec::new(),
+    });
+    replay_plan_t.replay_attachments = res_trailing.replay_attachments.clone();
+    let encoded_t = encode_vertex_request_with_options(
+        &config,
+        &replay_plan_t,
+        &EncodeOptions::new().with_replay_store(&store_trailing),
+    )
+    .expect("encode trailing replay");
+    assert_eq!(
+        encoded_t.body["contents"][1]["parts"],
+        json!([
+            { "text": "", "thoughtSignature": "SIG_THINK" },
+            { "text": "Visible answer", "thoughtSignature": "SIG_NEXT" }
+        ])
+    );
+
+    // Case C: Positive control — signed buffered partial-tag chunk flushed at EOF attaches its
+    // stashed signature onto the flushed tail text.
+    let frames_eof = [json!({
+        "responseId": "vtx_sig_sep_eof",
+        "candidates": [{
+            "content": { "role": "model", "parts": [{ "text": "<thi", "thoughtSignature": "SIG_EOF" }] },
+            "finishReason": "STOP"
+        }]
+    })];
+    let sse_eof: Vec<Vec<u8>> = frames_eof
+        .iter()
+        .map(|frame| format!("data: {frame}\n\n").into_bytes())
+        .collect();
+
+    let store_eof = InMemoryReplayPayloadStore::new();
+    let (tx_e, rx_e) = mpsc::channel(32);
+    let res_eof = parse_vertex_chunks_with_hooks(
+        sse_eof,
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        Some(&store_eof),
+        hooks,
+        &tx_e,
+    )
+    .await
+    .expect("EOF flush attaches stashed signature");
+    drop(tx_e);
+    let _ = drain_events(rx_e).await;
+
+    assert_eq!(
+        res_eof.assistant_content,
+        vec![ContentBlock::Text {
+            text: "<thi".to_owned(),
+        }]
+    );
+    let raw_signed_e =
+        load_verified_payload(&store_eof, &res_eof.replay_attachments[0].payload_ref)
+            .expect("load eof payload")
+            .expect("eof payload present");
+    let signed_e: VertexSignedBlocksPayload =
+        serde_json::from_slice(&raw_signed_e).expect("decode eof signed payload");
+    assert_eq!(signed_e.parts.len(), 1);
+    assert_eq!(signed_e.parts[0].thought_signature, "SIG_EOF");
+    assert_eq!(signed_e.parts[0].text.as_deref(), Some("<thi"));
+}
+
+#[tokio::test]
+async fn auth_chain_preserves_both_cli_and_metadata_errors_when_both_opt_in_fallbacks_fail() {
+    let empty_home = TempDir::new().expect("empty home");
+    let session_secret = "SESSION_META_SECRET_VALUE";
+    let shared_redactor = StreamingLiteralRedactor::with_default_limit(vec![ProtectedSecret::new(
+        "meta_secret",
+        session_secret,
+        b"[REDACTED]".to_vec(),
+    )])
+    .expect("build redactor");
+
+    let failing_cmd = Arc::new(MockCommandRunner::returning(Ok(VertexCommandOutput {
+        success: false,
+        exit_code: Some(1),
+        stdout: Zeroizing::new(String::new()),
+        stderr: "gcloud login expired for Bearer ya29.LEAKED_CLI_TOKEN".to_owned(),
+    })));
+    let failing_meta = Arc::new(MockAuthTransport::returning(Ok(VertexAuthHttpResponse {
+        status: 503,
+        headers: BTreeMap::new(),
+        body: Zeroizing::new(
+            format!("metadata backend unavailable detail={session_secret}").into_bytes(),
+        ),
+    })));
+
+    let chain = VertexAuthChain::new(
+        Arc::new(MapVertexEnv::new().with_home_dir(empty_home.path())),
+        failing_meta,
+        failing_cmd,
+        Arc::new(SystemClock),
+        VertexAuthChainOptions::new()
+            .with_allow_gcloud_cli(true)
+            .with_allow_gce_metadata(true),
+    )
+    .with_secret_redactor(shared_redactor);
+
+    let err = chain.resolve().await.unwrap_err();
+    assert!(matches!(err, VertexError::Auth(_)));
+    let msg = err.to_string();
+    assert!(
+        msg.contains("gcloud CLI fallback failed") && msg.contains("exited with code Some(1)"),
+        "error must preserve gcloud CLI failure diagnostic: {msg}"
+    );
+    assert!(
+        msg.contains("GCE metadata fallback also failed")
+            && msg.contains("HTTP 503")
+            && msg.contains("metadata backend unavailable"),
+        "error must preserve GCE metadata failure diagnostic: {msg}"
+    );
+    assert!(
+        !msg.contains("LEAKED_CLI_TOKEN") && !msg.contains(session_secret),
+        "combined error must redact secrets from both fallback tiers: {msg}"
     );
 }
