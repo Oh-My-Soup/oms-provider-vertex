@@ -28,6 +28,7 @@ use oms_contracts::{
     ProviderRequestPlan, RedirectPolicy, RunId, SecretHandleId, ServiceTier, SessionId,
     ThinkingEffort, TurnId,
 };
+use oms_provider_support::{MAX_SSE_BODY_BYTES, MAX_SSE_LINE_BYTES};
 use oms_provider_vertex::{
     Clock, EncodeOptions, FixedClock, GEMINI_25_BUDGET_HIGH, GEMINI_25_BUDGET_LOW,
     GEMINI_25_BUDGET_MEDIUM, GEMINI_25_BUDGET_MINIMAL, GEMINI_25_BUDGET_OFF,
@@ -36,14 +37,14 @@ use oms_provider_vertex::{
     ThinkingLoopConfig, VertexAuthBroker, VertexAuthChain, VertexAuthChainOptions,
     VertexAuthHttpRequest, VertexAuthHttpResponse, VertexAuthSource, VertexAuthTransport,
     VertexBrokerRegistration, VertexCacheRetentionPlan, VertexCommandOutput, VertexCommandRunner,
-    VertexError, VertexGeminiConfig, VertexGeminiProvider, VertexLocation, VertexServiceTier,
-    VertexSignedBlocksPayload, VertexSignedPartKind, VertexStreamHooks, VertexThinkingConfig,
-    VertexThinkingLevel, clamp_vertex_effort, default_adc_credentials_path, encode_vertex_request,
-    encode_vertex_request_with_options, gemini_25_thinking_budget_for_effort,
-    load_verified_payload, map_vertex_service_tier_header, parse_adc_credentials_json,
-    parse_vertex_body_with_hooks, parse_vertex_chunks_with_hooks,
-    resolve_gemini_25_thinking_budget, resolve_vertex_cache_retention,
-    resolve_vertex_thinking_config, sign_service_account_jwt,
+    VertexEnv, VertexError, VertexGeminiConfig, VertexGeminiProvider, VertexLocation,
+    VertexServiceTier, VertexSignedBlocksPayload, VertexSignedPartKind, VertexSseParser,
+    VertexStreamHooks, VertexThinkingConfig, VertexThinkingLevel, clamp_vertex_effort,
+    default_adc_credentials_path, encode_vertex_request, encode_vertex_request_with_options,
+    gemini_25_thinking_budget_for_effort, load_verified_payload, map_vertex_service_tier_header,
+    parse_adc_credentials_json, parse_vertex_body_with_hooks, parse_vertex_chunks_with_hooks,
+    parse_vertex_stream_with_hooks, resolve_gemini_25_thinking_budget,
+    resolve_vertex_cache_retention, resolve_vertex_thinking_config, sign_service_account_jwt,
 };
 use oms_sdk::{HttpCredentialBroker, Provider, SdkError};
 use oms_security_runtime::{
@@ -4008,4 +4009,857 @@ async fn gcloud_cli_error_scrubs_special_byte_session_secrets_straddling_excerpt
             "gcloud error leaked `{forbidden}`: {msg}"
         );
     }
+}
+
+#[tokio::test]
+async fn healed_and_native_thought_parts_never_coalesce_or_corrupt_thought_signatures() {
+    let config = VertexGeminiConfig::new(
+        "gcp-thought-origin",
+        VertexLocation::Global,
+        "gemini-2.5-pro",
+        ProviderAccountAffinity::new("acct-thought-origin").unwrap(),
+        SecretHandleId::new("vertex-thought-origin-handle").unwrap(),
+    );
+    let ctx = ParseContext {
+        turn_id: TurnId::new(1),
+        covered_entries: vec![1],
+        base_projection_digest: ContentDigest::sha256_of(b"thought-origin-ctx"),
+        compatibility_key: config.compatibility_key(),
+        now_unix_ms: SystemClock.now_unix_ms(),
+    };
+    let hooks = VertexStreamHooks::with_defaults();
+
+    // Case A: Healed `<think>` followed by signed native `thought: true` (`part_idx == 0`) must
+    // NOT coalesce into one signed thought part.
+    let frames_a = [
+        json!({
+            "responseId": "vtx_origin_a",
+            "candidates": [{
+                "content": { "role": "model", "parts": [{ "text": "<think>leaked</think>" }] }
+            }]
+        }),
+        json!({
+            "responseId": "vtx_origin_a",
+            "candidates": [{
+                "content": { "role": "model", "parts": [{ "thought": true, "text": "native", "thoughtSignature": "SIG_NATIVE" }] },
+                "finishReason": "STOP"
+            }]
+        }),
+    ];
+    let chunks_a: Vec<Vec<u8>> = frames_a
+        .iter()
+        .map(|frame| format!("data: {frame}\n\n").into_bytes())
+        .collect();
+    let store_a = InMemoryReplayPayloadStore::new();
+    let (tx_a, rx_a) = mpsc::channel(32);
+    let res_a = parse_vertex_chunks_with_hooks(
+        chunks_a,
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        Some(&store_a),
+        hooks,
+        &tx_a,
+    )
+    .await
+    .expect("healed then signed native thought succeeds");
+    drop(tx_a);
+    let _ = drain_events(rx_a).await;
+
+    assert_eq!(
+        res_a.assistant_content,
+        vec![
+            ContentBlock::Reasoning {
+                text: "leaked".to_owned(),
+                signature: None,
+            },
+            ContentBlock::Reasoning {
+                text: "native".to_owned(),
+                signature: Some("SIG_NATIVE".to_owned()),
+            },
+        ]
+    );
+    let raw_signed_a = load_verified_payload(&store_a, &res_a.replay_attachments[0].payload_ref)
+        .expect("load signed a")
+        .expect("signed a present");
+    let signed_a: VertexSignedBlocksPayload =
+        serde_json::from_slice(&raw_signed_a).expect("decode signed a");
+    assert_eq!(signed_a.parts.len(), 1);
+    assert_eq!(signed_a.parts[0].thought_signature, "SIG_NATIVE");
+    assert_eq!(signed_a.parts[0].text.as_deref(), Some("native"));
+
+    // Case B: Unsigned native thought -> healed `<think>` -> signed native thought keeps all three
+    // parts distinct so `SIG_NATIVE_2` never wraps the healed reasoning text.
+    let frames_b = [
+        json!({
+            "responseId": "vtx_origin_b",
+            "candidates": [{
+                "content": { "role": "model", "parts": [{ "thought": true, "text": "open " }] }
+            }]
+        }),
+        json!({
+            "responseId": "vtx_origin_b",
+            "candidates": [{
+                "content": { "role": "model", "parts": [{ "text": "<think>healed</think>" }] }
+            }]
+        }),
+        json!({
+            "responseId": "vtx_origin_b",
+            "candidates": [{
+                "content": { "role": "model", "parts": [{ "thought": true, "text": "signed", "thoughtSignature": "SIG_NATIVE_2" }] },
+                "finishReason": "STOP"
+            }]
+        }),
+    ];
+    let chunks_b: Vec<Vec<u8>> = frames_b
+        .iter()
+        .map(|frame| format!("data: {frame}\n\n").into_bytes())
+        .collect();
+    let store_b = InMemoryReplayPayloadStore::new();
+    let (tx_b, rx_b) = mpsc::channel(32);
+    let res_b = parse_vertex_chunks_with_hooks(
+        chunks_b,
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        Some(&store_b),
+        hooks,
+        &tx_b,
+    )
+    .await
+    .expect("interleaved native/healed/signed thought succeeds");
+    drop(tx_b);
+    let _ = drain_events(rx_b).await;
+
+    assert_eq!(
+        res_b.assistant_content,
+        vec![
+            ContentBlock::Reasoning {
+                text: "open ".to_owned(),
+                signature: None,
+            },
+            ContentBlock::Reasoning {
+                text: "healed".to_owned(),
+                signature: None,
+            },
+            ContentBlock::Reasoning {
+                text: "signed".to_owned(),
+                signature: Some("SIG_NATIVE_2".to_owned()),
+            },
+        ]
+    );
+    let raw_signed_b = load_verified_payload(&store_b, &res_b.replay_attachments[0].payload_ref)
+        .expect("load signed b")
+        .expect("signed b present");
+    let signed_b: VertexSignedBlocksPayload =
+        serde_json::from_slice(&raw_signed_b).expect("decode signed b");
+    assert_eq!(signed_b.parts.len(), 1);
+    assert_eq!(signed_b.parts[0].thought_signature, "SIG_NATIVE_2");
+    assert_eq!(signed_b.parts[0].text.as_deref(), Some("signed"));
+}
+
+#[tokio::test]
+async fn stream_markup_healer_resets_code_span_indent_and_escape_state_across_part_boundaries() {
+    let config = VertexGeminiConfig::new(
+        "gcp-healer-reset",
+        VertexLocation::Global,
+        "gemini-2.5-pro",
+        ProviderAccountAffinity::new("acct-healer-reset").unwrap(),
+        SecretHandleId::new("vertex-healer-reset-handle").unwrap(),
+    );
+    let ctx = ParseContext {
+        turn_id: TurnId::new(1),
+        covered_entries: vec![1],
+        base_projection_digest: ContentDigest::sha256_of(b"healer-reset-ctx"),
+        compatibility_key: config.compatibility_key(),
+        now_unix_ms: SystemClock.now_unix_ms(),
+    };
+    let hooks = VertexStreamHooks::with_defaults();
+
+    let cases = [
+        (
+            "unclosed_inline_code",
+            json!([
+                { "text": "Note: `unclosed" },
+                { "text": "<think>PRIVATE_INLINE</think>Answer" }
+            ]),
+            "PRIVATE_INLINE",
+        ),
+        (
+            "unclosed_fenced_code",
+            json!([
+                { "text": "```rust\nfn main()" },
+                { "text": "<think>PRIVATE_FENCE</think>Answer" }
+            ]),
+            "PRIVATE_FENCE",
+        ),
+        (
+            "dirty_line_indent",
+            json!([
+                { "text": "Prefix without newline" },
+                { "text": "```thinking\nSECRET_INDENT\n```\nAnswer" }
+            ]),
+            "SECRET_INDENT",
+        ),
+        (
+            "trailing_escape_backslash",
+            json!([
+                { "text": "Trailing \\" },
+                { "text": "```thinking\nSECRET_ESCAPED\n```\nAnswer" }
+            ]),
+            "SECRET_ESCAPED",
+        ),
+        (
+            "across_native_thought_boundary",
+            json!([
+                { "text": "Note: `unclosed" },
+                { "thought": true, "text": "native" },
+                { "text": "<think>SECRET_POST_THOUGHT</think>Answer" }
+            ]),
+            "SECRET_POST_THOUGHT",
+        ),
+    ];
+
+    for (label, parts, secret_reasoning) in cases {
+        let body = json!({
+            "responseId": format!("vtx_reset_{label}"),
+            "candidates": [{
+                "content": { "role": "model", "parts": parts },
+                "finishReason": "STOP"
+            }]
+        });
+        let (tx, rx) = mpsc::channel(32);
+        let res = parse_vertex_body_with_hooks(
+            body.to_string().as_bytes(),
+            &ctx,
+            &LogicalCallIdAllocator::default(),
+            None,
+            hooks,
+            &tx,
+        )
+        .await
+        .unwrap_or_else(|err| panic!("case {label} failed: {err}"));
+        drop(tx);
+        let events = drain_events(rx).await;
+
+        let visible_deltas: String = events
+            .iter()
+            .filter_map(|ev| match ev {
+                ProviderEvent::TextDelta { delta } => Some(delta.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !visible_deltas.contains(secret_reasoning) && !visible_deltas.contains("<think>"),
+            "case {label} leaked reasoning into TextDelta: {visible_deltas:?}"
+        );
+        assert!(
+            visible_deltas.contains("Answer"),
+            "case {label} dropped visible answer: {visible_deltas:?}"
+        );
+
+        let visible_blocks: String = res
+            .assistant_content
+            .iter()
+            .filter_map(|blk| match blk {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !visible_blocks.contains(secret_reasoning),
+            "case {label} leaked reasoning into ContentBlock::Text: {visible_blocks:?}"
+        );
+
+        let reasoning_blocks: String = res
+            .assistant_content
+            .iter()
+            .filter_map(|blk| match blk {
+                ContentBlock::Reasoning { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            reasoning_blocks.contains(secret_reasoning),
+            "case {label} did not route `{secret_reasoning}` into Reasoning: {reasoning_blocks:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn stream_markup_healer_isolates_empty_buffer_dsml_and_harmony_signatures_without_bleed() {
+    let config = VertexGeminiConfig::new(
+        "gcp-empty-nonprose",
+        VertexLocation::Global,
+        "gemini-2.5-pro",
+        ProviderAccountAffinity::new("acct-empty-nonprose").unwrap(),
+        SecretHandleId::new("vertex-empty-nonprose-handle").unwrap(),
+    );
+    let ctx = ParseContext {
+        turn_id: TurnId::new(1),
+        covered_entries: vec![1],
+        base_projection_digest: ContentDigest::sha256_of(b"empty-nonprose-ctx"),
+        compatibility_key: config.compatibility_key(),
+        now_unix_ms: SystemClock.now_unix_ms(),
+    };
+    let hooks = VertexStreamHooks::with_defaults();
+
+    let parse_and_replay = |frames: Vec<Value>| {
+        let cfg = config.clone();
+        let ctx_clone = ctx.clone();
+        async move {
+            let sse: Vec<Vec<u8>> = frames
+                .iter()
+                .map(|frame| format!("data: {frame}\n\n").into_bytes())
+                .collect();
+            let store = InMemoryReplayPayloadStore::new();
+            let (tx, rx) = mpsc::channel(32);
+            let res = parse_vertex_chunks_with_hooks(
+                sse,
+                &ctx_clone,
+                &LogicalCallIdAllocator::default(),
+                Some(&store),
+                hooks,
+                &tx,
+            )
+            .await
+            .expect("parse chunks");
+            drop(tx);
+            let _ = drain_events(rx).await;
+
+            let mut plan = user_plan("gemini-2.5-pro", "follow up");
+            plan.messages.push(CanonicalMessage {
+                entry_id: 2,
+                parent_entry_id: Some(1),
+                turn_id: TurnId::new(1),
+                role: MessageRole::Assistant,
+                content: res.assistant_content.clone(),
+                created_at_unix_ms: 1_700_800_000_100,
+                injection_receipts: Vec::new(),
+            });
+            plan.messages.push(CanonicalMessage {
+                entry_id: 3,
+                parent_entry_id: Some(2),
+                turn_id: TurnId::new(2),
+                role: MessageRole::User,
+                content: vec![ContentBlock::Text {
+                    text: "next".to_owned(),
+                }],
+                created_at_unix_ms: 1_700_800_000_200,
+                injection_receipts: Vec::new(),
+            });
+            plan.replay_attachments = res.replay_attachments;
+            let encoded = encode_vertex_request_with_options(
+                &cfg,
+                &plan,
+                &EncodeOptions::new().with_replay_store(&store),
+            )
+            .expect("encode replay");
+            encoded.body["contents"][1]["parts"].clone()
+        }
+    };
+
+    // Case 1: Unsigned `"Hello"` followed by DSML envelope with `SIG_DSML` (`buf.is_empty()` in
+    // `InDsmlEnvelope`) must NEVER retroactively sign `"Hello"`.
+    let replayed_dsml = parse_and_replay(vec![
+        json!({
+            "responseId": "vtx_dsml_bleed",
+            "candidates": [{ "content": { "role": "model", "parts": [{ "text": "Hello" }] } }]
+        }),
+        json!({
+            "responseId": "vtx_dsml_bleed",
+            "candidates": [{
+                "content": { "role": "model", "parts": [{ "text": "<｜DSML｜function_calls>payload", "thoughtSignature": "SIG_DSML" }] },
+                "finishReason": "STOP"
+            }]
+        }),
+    ])
+    .await;
+    assert_eq!(
+        replayed_dsml,
+        json!([
+            { "text": "Hello" },
+            { "text": "", "thoughtSignature": "SIG_DSML" }
+        ])
+    );
+
+    // Case 2: Unsigned `"Hello"` followed by Harmony tool body with `SIG_HARM` (`buf.is_empty()`
+    // in `HarmonyToolBody`) must NEVER retroactively sign `"Hello"`.
+    let replayed_harmony_tool = parse_and_replay(vec![
+        json!({
+            "responseId": "vtx_harmony_tool_bleed",
+            "candidates": [{ "content": { "role": "model", "parts": [{ "text": "Hello" }] } }]
+        }),
+        json!({
+            "responseId": "vtx_harmony_tool_bleed",
+            "candidates": [{
+                "content": { "role": "model", "parts": [{ "text": "<|channel|>commentary to=functions.read<|message|>{\"p\":1}", "thoughtSignature": "SIG_HARM" }] },
+                "finishReason": "STOP"
+            }]
+        }),
+    ])
+    .await;
+    assert_eq!(
+        replayed_harmony_tool,
+        json!([
+            { "text": "Hello" },
+            { "text": "", "thoughtSignature": "SIG_HARM" }
+        ])
+    );
+
+    // Case 3: Unsigned `"Hello"` followed by `<|start|>` (`SIG_1`, empty-buffer
+    // `HarmonyAfterStart`) + `assistant<|channel|>final<|message|>Answer` (`SIG_1`) keeps
+    // `"Hello"` unsigned and binds `SIG_1` cleanly onto `"Answer"` without duplicating `SIG_1`.
+    let replayed_harmony_same = parse_and_replay(vec![
+        json!({
+            "responseId": "vtx_harmony_start_same",
+            "candidates": [{ "content": { "role": "model", "parts": [{ "text": "Hello" }] } }]
+        }),
+        json!({
+            "responseId": "vtx_harmony_start_same",
+            "candidates": [{ "content": { "role": "model", "parts": [{ "text": "<|start|>", "thoughtSignature": "SIG_1" }] } }]
+        }),
+        json!({
+            "responseId": "vtx_harmony_start_same",
+            "candidates": [{
+                "content": { "role": "model", "parts": [{ "text": "assistant<|channel|>final<|message|>Answer", "thoughtSignature": "SIG_1" }] },
+                "finishReason": "STOP"
+            }]
+        }),
+    ])
+    .await;
+    assert_eq!(
+        replayed_harmony_same,
+        json!([
+            { "text": "Hello" },
+            { "text": "Answer", "thoughtSignature": "SIG_1" }
+        ])
+    );
+
+    // Case 4: Partial DSML closer `</｜DSML` inside `InDsmlEnvelope` is suppressed (NOT visible
+    // holdback), so closing DSML followed by an unsigned `<thi` holdback at EOF keeps
+    // `SIG_DSML_PARTIAL` separate from `<thi`.
+    let replayed_dsml_partial = parse_and_replay(vec![
+        json!({
+            "responseId": "vtx_dsml_partial",
+            "candidates": [{
+                "content": { "role": "model", "parts": [{ "text": "<｜DSML｜function_calls>payload</｜DSML", "thoughtSignature": "SIG_DSML_PARTIAL" }] }
+            }]
+        }),
+        json!({
+            "responseId": "vtx_dsml_partial",
+            "candidates": [{
+                "content": { "role": "model", "parts": [{ "text": "｜function_calls><thi" }] },
+                "finishReason": "STOP"
+            }]
+        }),
+    ])
+    .await;
+    assert_eq!(
+        replayed_dsml_partial,
+        json!([
+            { "text": "", "thoughtSignature": "SIG_DSML_PARTIAL" },
+            { "text": "<thi" }
+        ])
+    );
+}
+
+#[tokio::test]
+async fn endpoint_override_and_auth_urls_reject_backslash_control_char_and_slashless_traversal() {
+    let bad_urls = [
+        "https://proxy.example\\v1\\..\\admin/sub",
+        "https://proxy.example/v1/.\t./admin",
+        "https://proxy.example/v1/.\r\n./admin",
+        "https:proxy.example/v1/../admin",
+        "https://proxy.example/v1/%2e%2e/admin",
+        "https://proxy.example/v1/./admin",
+        "https://user:pass@proxy.example/v1",
+    ];
+
+    for bad in bad_urls {
+        let cfg = VertexGeminiConfig::new(
+            "gcp-url-guard",
+            VertexLocation::Global,
+            "gemini-2.5-pro",
+            ProviderAccountAffinity::new("acct-url-guard").unwrap(),
+            SecretHandleId::new("vertex-url-guard-handle").unwrap(),
+        )
+        .with_endpoint_override(bad);
+        assert!(
+            matches!(cfg.validate(), Err(VertexError::InvalidConfig(_))),
+            "validate() must reject endpoint_override `{bad:?}`"
+        );
+        assert!(
+            matches!(
+                cfg.endpoint_url_for_model("gemini-2.5-pro"),
+                Err(VertexError::InvalidConfig(_))
+            ),
+            "endpoint_url_for_model() must reject endpoint_override `{bad:?}`"
+        );
+    }
+
+    // Positive control: clean custom path override continues to resolve.
+    let valid_cfg = VertexGeminiConfig::new(
+        "gcp-url-guard",
+        VertexLocation::Global,
+        "gemini-2.5-pro",
+        ProviderAccountAffinity::new("acct-url-guard").unwrap(),
+        SecretHandleId::new("vertex-url-guard-handle").unwrap(),
+    )
+    .with_endpoint_override("https://proxy.example/custom/v1");
+    let resolved = valid_cfg
+        .endpoint_url_for_model("gemini-2.5-pro")
+        .expect("clean custom override succeeds");
+    assert_eq!(
+        resolved.as_str(),
+        "https://proxy.example/custom/v1/projects/gcp-url-guard/locations/global/publishers/google/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+    );
+
+    // OAuth / metadata URLs in `VertexAuthChain` reject the same backslash/control/slashless vectors.
+    let empty_home = TempDir::new().expect("empty home");
+    for bad in [
+        "http://169.254.169.254\\computeMetadata\\..\\secret",
+        "http://169.254.169.254/computeMetadata/.\t./secret",
+        "http:169.254.169.254/computeMetadata/../secret",
+        "http://169.254.169.254/computeMetadata/%2e%2e/secret",
+    ] {
+        let chain = VertexAuthChain::new(
+            Arc::new(MapVertexEnv::new().with_home_dir(empty_home.path())),
+            Arc::new(MockAuthTransport::returning(Ok(VertexAuthHttpResponse {
+                status: 200,
+                headers: BTreeMap::new(),
+                body: Zeroizing::new(
+                    br#"{"access_token":"ya29.unused","expires_in":3600}"#.to_vec(),
+                ),
+            }))),
+            Arc::new(MockCommandRunner::returning(Err(VertexError::Auth(
+                "cli unused".to_owned(),
+            )))),
+            Arc::new(SystemClock),
+            VertexAuthChainOptions::new()
+                .with_allow_gce_metadata(true)
+                .with_metadata_token_url_override(bad),
+        );
+        assert!(
+            matches!(chain.resolve().await, Err(VertexError::Auth(_))),
+            "metadata_token_url `{bad:?}` must be rejected"
+        );
+    }
+}
+
+struct MutableTestEnv {
+    vars: Mutex<BTreeMap<String, String>>,
+    home: std::path::PathBuf,
+}
+
+impl MutableTestEnv {
+    fn new(home: std::path::PathBuf) -> Self {
+        Self {
+            vars: Mutex::new(BTreeMap::new()),
+            home,
+        }
+    }
+
+    fn set(&self, key: &str, value: &str) {
+        self.vars
+            .lock()
+            .unwrap()
+            .insert(key.to_owned(), value.to_owned());
+    }
+
+    fn remove(&self, key: &str) {
+        self.vars.lock().unwrap().remove(key);
+    }
+}
+
+impl VertexEnv for MutableTestEnv {
+    fn get(&self, key: &str) -> Option<String> {
+        self.vars.lock().unwrap().get(key).cloned()
+    }
+
+    fn home_dir(&self) -> Option<std::path::PathBuf> {
+        Some(self.home.clone())
+    }
+}
+
+struct SequencedAuthTransport {
+    responses: Mutex<std::collections::VecDeque<VertexAuthHttpResponse>>,
+}
+
+impl SequencedAuthTransport {
+    fn new(responses: Vec<VertexAuthHttpResponse>) -> Self {
+        Self {
+            responses: Mutex::new(responses.into()),
+        }
+    }
+}
+
+#[async_trait]
+impl VertexAuthTransport for SequencedAuthTransport {
+    async fn send(
+        &self,
+        _req: VertexAuthHttpRequest,
+    ) -> Result<VertexAuthHttpResponse, VertexError> {
+        self.responses
+            .lock()
+            .unwrap()
+            .pop_front()
+            .ok_or_else(|| VertexError::Auth("no more mock auth responses".to_owned()))
+    }
+}
+
+#[tokio::test]
+async fn vertex_auth_broker_handles_expiry_narrowing_refreshes_while_enforcing_external_epoch_fences()
+ {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+    let addr = listener.local_addr().expect("mock addr");
+    let seen_tokens = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_srv = Arc::clone(&seen_tokens);
+
+    let server = tokio::spawn(async move {
+        for _ in 0..6 {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let req = read_http_request(&mut stream).await;
+            if let Some(auth_val) = req.headers.get("authorization") {
+                seen_srv.lock().unwrap().push(auth_val.clone());
+            }
+            let body = json!({
+                "responseId": "vtx_narrow_ok",
+                "candidates": [{
+                    "content": { "role": "model", "parts": [{ "text": "ok" }] },
+                    "finishReason": "STOP"
+                }]
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).await.expect("write resp");
+        }
+    });
+
+    let empty_home = TempDir::new().expect("empty home");
+    let env = Arc::new(MutableTestEnv::new(empty_home.path().to_path_buf()));
+    env.set("GOOGLE_OAUTH_ACCESS_TOKEN", "ya29.TIER1_ENV_NO_EXPIRY");
+
+    let transport = Arc::new(SequencedAuthTransport::new(vec![
+        VertexAuthHttpResponse {
+            status: 200,
+            headers: BTreeMap::new(),
+            body: Zeroizing::new(
+                br#"{"access_token":"ya29.META_ONE_HOUR","expires_in":3600}"#.to_vec(),
+            ),
+        },
+        VertexAuthHttpResponse {
+            status: 200,
+            headers: BTreeMap::new(),
+            body: Zeroizing::new(
+                br#"{"access_token":"ya29.META_FIVE_MIN","expires_in":300}"#.to_vec(),
+            ),
+        },
+    ]));
+
+    let config = VertexGeminiConfig::new(
+        "gcp-epoch-narrow",
+        VertexLocation::Global,
+        "gemini-2.5-pro",
+        ProviderAccountAffinity::new("acct-epoch-narrow").unwrap(),
+        SecretHandleId::new("vertex-epoch-narrow-handle").unwrap(),
+    )
+    .with_endpoint_override(format!("http://{addr}/v1"));
+    let registration = VertexBrokerRegistration::for_config(&config).expect("registration");
+
+    let epochs = LiveEpochFence::initial();
+    let scoped_broker =
+        Arc::new(ScopedHttpCredentialBroker::new(epochs.clone()).expect("scoped broker"));
+    let chain = Arc::new(VertexAuthChain::new(
+        env.clone(),
+        transport,
+        Arc::new(MockCommandRunner::returning(Err(VertexError::Auth(
+            "cli unused".to_owned(),
+        )))),
+        Arc::new(SystemClock),
+        VertexAuthChainOptions::new().with_allow_gce_metadata(true),
+    ));
+    let auth_broker = Arc::new(VertexAuthBroker::new(
+        chain,
+        scoped_broker.clone(),
+        registration,
+    ));
+
+    // Provider A uses live `EpochProvider`; Provider B uses default `StaticEpochProvider`.
+    let provider_live = VertexGeminiProvider::new(config.clone(), auth_broker.clone())
+        .expect("live provider")
+        .with_epoch_provider(Arc::new(epochs.clone()));
+    let provider_static =
+        VertexGeminiProvider::new(config.clone(), auth_broker.clone()).expect("static provider");
+
+    // Turn 1: Tier-1 env token (`expires_at: None`) succeeds.
+    let (tx1, rx1) = mpsc::channel(16);
+    provider_live
+        .stream_turn_typed(user_plan("gemini-2.5-pro", "turn 1"), tx1)
+        .await
+        .expect("turn 1 env token succeeds");
+    let _ = drain_events(rx1).await;
+
+    // Turn 2: Unset env token & invalidate -> resolves 1h metadata token (`None -> Some(3600s)`
+    // narrows expiry and bumps `capability_epoch` mid-call). Must NOT self-inflict `StaleEpoch`!
+    env.remove("GOOGLE_OAUTH_ACCESS_TOKEN");
+    let _ = auth_broker.invalidate_token().await;
+    let (tx2, rx2) = mpsc::channel(16);
+    provider_live
+        .stream_turn_typed(user_plan("gemini-2.5-pro", "turn 2"), tx2)
+        .await
+        .expect("turn 2 None->Some expiry narrowing succeeds");
+    let _ = drain_events(rx2).await;
+
+    // Turn 3: Default `StaticEpochProvider` provider still succeeds while zero external bumps occurred.
+    let (tx3, rx3) = mpsc::channel(16);
+    provider_static
+        .stream_turn_typed(user_plan("gemini-2.5-pro", "turn 3 static"), tx3)
+        .await
+        .expect("turn 3 static epoch provider succeeds across self-inflicted bump");
+    let _ = drain_events(rx3).await;
+
+    // Turn 4: Invalidate 1h token -> resolves shorter 5m token (`3600s -> 300s` narrows expiry
+    // again). Both live and static providers must continue succeeding.
+    let _ = auth_broker.invalidate_token().await;
+    let (tx4, rx4) = mpsc::channel(16);
+    provider_live
+        .stream_turn_typed(user_plan("gemini-2.5-pro", "turn 4 shorter ttl"), tx4)
+        .await
+        .expect("turn 4 1h->5m expiry narrowing succeeds");
+    let _ = drain_events(rx4).await;
+
+    let (tx5, rx5) = mpsc::channel(16);
+    provider_static
+        .stream_turn_typed(user_plan("gemini-2.5-pro", "turn 5 static"), tx5)
+        .await
+        .expect("turn 5 static epoch provider succeeds after second self-inflicted bump");
+    let _ = drain_events(rx5).await;
+
+    // Security negative control: an EXTERNAL capability epoch bump (e.g. revocation or policy
+    // narrowing outside `VertexAuthBroker`) MUST STILL fail closed with `SdkError::StaleEpoch`!
+    let _ = epochs.bump_capability().expect("external bump");
+    let (tx_stale, _rx_stale) = mpsc::channel(16);
+    let err_static = provider_static
+        .stream_turn_typed(user_plan("gemini-2.5-pro", "stale static"), tx_stale)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_static, VertexError::Broker(SdkError::StaleEpoch { .. })),
+        "external capability bump must fail static provider with StaleEpoch, got {err_static:?}"
+    );
+
+    // Live provider reflecting the external bump succeeds cleanly on Turn 6.
+    let (tx6, rx6) = mpsc::channel(16);
+    provider_live
+        .stream_turn_typed(
+            user_plan("gemini-2.5-pro", "turn 6 post external bump"),
+            tx6,
+        )
+        .await
+        .expect("live provider aligned with external bump succeeds");
+    let _ = drain_events(rx6).await;
+
+    server.await.expect("server join");
+    let tokens = seen_tokens.lock().unwrap();
+    assert_eq!(
+        tokens.as_slice(),
+        &[
+            "Bearer ya29.TIER1_ENV_NO_EXPIRY".to_owned(),
+            "Bearer ya29.META_ONE_HOUR".to_owned(),
+            "Bearer ya29.META_ONE_HOUR".to_owned(),
+            "Bearer ya29.META_FIVE_MIN".to_owned(),
+            "Bearer ya29.META_FIVE_MIN".to_owned(),
+            "Bearer ya29.META_FIVE_MIN".to_owned(),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn vertex_sse_and_json_parsers_enforce_max_line_and_body_byte_bounds() {
+    let config = VertexGeminiConfig::new(
+        "gcp-sse-bounds",
+        VertexLocation::Global,
+        "gemini-2.5-pro",
+        ProviderAccountAffinity::new("acct-sse-bounds").unwrap(),
+        SecretHandleId::new("vertex-sse-bounds-handle").unwrap(),
+    );
+    let ctx = ParseContext {
+        turn_id: TurnId::new(1),
+        covered_entries: vec![1],
+        base_projection_digest: ContentDigest::sha256_of(b"sse-bounds-ctx"),
+        compatibility_key: config.compatibility_key(),
+        now_unix_ms: SystemClock.now_unix_ms(),
+    };
+    let alloc = LogicalCallIdAllocator::default();
+
+    // 1. Single SSE `data:` frame exceeding `MAX_SSE_LINE_BYTES` (4 MiB) fails closed in
+    //    `VertexSseParser::push_chunk`.
+    let oversized_text = "x".repeat(MAX_SSE_LINE_BYTES + 1_024);
+    let oversized_frame = format!(
+        "data: {{\"candidates\":[{{\"content\":{{\"parts\":[{{\"text\":\"{oversized_text}\"}}]}},\"finishReason\":\"STOP\"}}]}}\n\n"
+    );
+    let mut parser = VertexSseParser::new();
+    let (tx1, _rx1) = mpsc::channel(8);
+    let err_line = parser
+        .push_chunk(oversized_frame.as_bytes(), &ctx, &alloc, &tx1)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_line, VertexError::MalformedResponse(ref msg) if msg.contains("exceeds maximum allowed")),
+        "expected MalformedResponse line/frame size error, got {err_line:?}"
+    );
+
+    // 2. Multi-line `data:` SSE frame whose individual lines are < 4 MiB but whose joined payload
+    //    exceeds `MAX_SSE_LINE_BYTES` also fails closed (`FrameTooLong`).
+    let half_line = "a".repeat((MAX_SSE_LINE_BYTES / 2) + 512);
+    let multi_data_frame = format!("data: {half_line}\ndata: {half_line}\n\n");
+    let mut parser_multi = VertexSseParser::new();
+    let (tx2, _rx2) = mpsc::channel(8);
+    let err_frame = parser_multi
+        .push_chunk(multi_data_frame.as_bytes(), &ctx, &alloc, &tx2)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_frame, VertexError::MalformedResponse(ref msg) if msg.contains("exceeds maximum allowed")),
+        "expected FrameTooLong error on oversized multi-line data frame, got {err_frame:?}"
+    );
+
+    // 3. `parse_vertex_stream_with_hooks` rejects SSE bodies larger than `MAX_SSE_BODY_BYTES`.
+    let oversized_body = vec![b' '; MAX_SSE_BODY_BYTES + 1];
+    let (tx3, _rx3) = mpsc::channel(8);
+    let err_stream_body = parse_vertex_stream_with_hooks(
+        &oversized_body,
+        &ctx,
+        &alloc,
+        None,
+        VertexStreamHooks::default(),
+        &tx3,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err_stream_body, VertexError::MalformedResponse(ref msg) if msg.contains("exceeds maximum allowed")),
+        "expected BodyTooLong error in parse_vertex_stream_with_hooks, got {err_stream_body:?}"
+    );
+
+    // 4. `parse_vertex_body_with_hooks` rejects JSON bodies larger than `MAX_SSE_BODY_BYTES`.
+    let (tx4, _rx4) = mpsc::channel(8);
+    let err_json_body = parse_vertex_body_with_hooks(
+        &oversized_body,
+        &ctx,
+        &alloc,
+        None,
+        VertexStreamHooks::default(),
+        &tx4,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err_json_body, VertexError::MalformedResponse(ref msg) if msg.contains("exceeds maximum allowed")),
+        "expected BodyTooLong error in parse_vertex_body_with_hooks, got {err_json_body:?}"
+    );
 }
