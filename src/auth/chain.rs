@@ -871,11 +871,63 @@ fn auth_error_detail(err: VertexError) -> String {
     }
 }
 
+fn has_auth_url_path_traversal(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    path.split('/').any(|seg| seg == ".." || seg == ".")
+        || path.contains('\\')
+        || lower.contains("%2e")
+        || lower.contains("%2f")
+        || lower.contains("%5c")
+        || lower.contains("%00")
+}
+
 fn validate_endpoint_url(raw: &str, label: &str) -> Result<Url, VertexError> {
+    if raw.bytes().any(|byte| byte.is_ascii_control()) {
+        return Err(VertexError::Auth(format!(
+            "{label} must not contain ASCII control characters"
+        )));
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(VertexError::Auth(format!("{label} must not be empty")));
     }
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err(VertexError::Auth(format!(
+            "{label} must not contain whitespace"
+        )));
+    }
+    let Some((raw_scheme, after_scheme)) = trimmed.split_once("://") else {
+        return Err(VertexError::Auth(format!(
+            "{label} must begin with http:// or https://"
+        )));
+    };
+    if !(raw_scheme.eq_ignore_ascii_case("https") || raw_scheme.eq_ignore_ascii_case("http")) {
+        return Err(VertexError::Auth(format!(
+            "unsupported {label} scheme `{raw_scheme}`; expected http or https"
+        )));
+    }
+    let before_query_or_frag = after_scheme.split(['?', '#']).next().unwrap_or("");
+    if before_query_or_frag.contains('\\') {
+        return Err(VertexError::Auth(format!(
+            "{label} must not contain backslashes"
+        )));
+    }
+    let (raw_authority, raw_path) = before_query_or_frag
+        .split_once('/')
+        .map_or((before_query_or_frag, ""), |(authority, path)| {
+            (authority, path)
+        });
+    if raw_authority.contains('@') {
+        return Err(VertexError::Auth(format!(
+            "{label} must not contain embedded userinfo"
+        )));
+    }
+    if has_auth_url_path_traversal(raw_path) {
+        return Err(VertexError::Auth(format!(
+            "{label} path must not contain traversal segments"
+        )));
+    }
+
     let parsed =
         Url::parse(trimmed).map_err(|err| VertexError::Auth(format!("invalid {label}: {err}")))?;
     if !matches!(parsed.scheme(), "https" | "http") {
@@ -895,6 +947,11 @@ fn validate_endpoint_url(raw: &str, label: &str) -> Result<Url, VertexError> {
     if parsed.fragment().is_some() {
         return Err(VertexError::Auth(format!(
             "{label} must not contain a URL fragment"
+        )));
+    }
+    if has_auth_url_path_traversal(parsed.path()) {
+        return Err(VertexError::Auth(format!(
+            "{label} path must not contain traversal segments"
         )));
     }
     Ok(parsed)

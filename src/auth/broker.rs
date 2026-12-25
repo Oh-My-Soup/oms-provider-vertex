@@ -5,8 +5,8 @@ use std::{fmt, path::PathBuf, sync::Arc};
 
 use async_trait::async_trait;
 use oms_contracts::{
-    CredentialScope, HttpBrokerRequest, HttpBrokerResponse, ProviderAccountAffinity,
-    RedirectPolicy, SecretHandleId,
+    CapabilityEpoch, CredentialScope, HttpBrokerRequest, HttpBrokerResponse,
+    ProviderAccountAffinity, RedirectPolicy, SecretHandleId,
 };
 use oms_sdk::{HttpBrokerStreamResponse, HttpCredentialBroker, SdkError};
 use oms_security_runtime::{BrokerSecretEntry, ScopedHttpCredentialBroker, canonical_origin};
@@ -254,10 +254,29 @@ impl VertexAccessToken {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct RegisteredBrokerState {
     installed_version: u64,
     installed_metadata: Option<VertexTokenMetadata>,
+    /// Cumulative `+1` `capability_epoch` bumps strictly caused by [`VertexAuthBroker`]
+    /// refreshing its own token handle with a narrower `expires_at_unix_ms`.
+    self_inflicted_epoch_bumps: u64,
+    /// `true` while zero external `capability_epoch` bumps have been observed on the underlying
+    /// broker fence since [`CapabilityEpoch::initial()`], allowing default `StaticEpochProvider`
+    /// callers to stay valid across self-inflicted expiry-narrowing refreshes while still failing
+    /// closed immediately on any external revocation or narrowing.
+    static_initial_unrevoked: bool,
+}
+
+impl Default for RegisteredBrokerState {
+    fn default() -> Self {
+        Self {
+            installed_version: 0,
+            installed_metadata: None,
+            self_inflicted_epoch_bumps: 0,
+            static_initial_unrevoked: true,
+        }
+    }
 }
 
 /// Dynamic [`HttpCredentialBroker`] combining [`VertexAuthChain`] with
@@ -322,15 +341,113 @@ impl VertexAuthBroker {
         version: u64,
     ) -> Result<VertexTokenMetadata, VertexError> {
         let mut state = self.register_state.lock().await;
+        let (metadata, _caused_self_bump) =
+            self.install_versioned_token_locked(&mut state, token, version)?;
+        Ok(metadata)
+    }
+
+    fn install_versioned_token_locked(
+        &self,
+        state: &mut RegisteredBrokerState,
+        token: &VertexAccessToken,
+        version: u64,
+    ) -> Result<(VertexTokenMetadata, bool), VertexError> {
         if version <= state.installed_version {
             if let Some(ref metadata) = state.installed_metadata {
-                return Ok(metadata.clone());
+                return Ok((metadata.clone(), false));
             }
         }
+        let epoch_before = self
+            .http_broker
+            .epochs()
+            .current()
+            .capability_epoch
+            .as_u64();
+        let expected_unrevoked = CapabilityEpoch::initial()
+            .as_u64()
+            .saturating_add(state.self_inflicted_epoch_bumps);
+        if epoch_before != expected_unrevoked {
+            state.static_initial_unrevoked = false;
+        }
+
+        let will_narrow_own_expiry = self.registration.enforce_broker_expiry
+            && state.installed_metadata.is_some()
+            && token.expires_at_unix_ms().is_some_and(|new_exp| {
+                state
+                    .installed_metadata
+                    .as_ref()
+                    .and_then(|old| old.expires_at_unix_ms)
+                    .is_none_or(|old_exp| new_exp < old_exp)
+            });
+
         let metadata = token.register_into_broker(&self.http_broker, &self.registration)?;
+        let epoch_after = self
+            .http_broker
+            .epochs()
+            .current()
+            .capability_epoch
+            .as_u64();
+        let caused_self_bump = if will_narrow_own_expiry && epoch_after > epoch_before {
+            state.self_inflicted_epoch_bumps = state.self_inflicted_epoch_bumps.saturating_add(1);
+            if epoch_after != epoch_before.saturating_add(1) {
+                // A concurrent external caller also bumped `capability_epoch`.
+                state.static_initial_unrevoked = false;
+            }
+            true
+        } else {
+            if epoch_after != epoch_before {
+                state.static_initial_unrevoked = false;
+            }
+            false
+        };
+
         state.installed_version = version;
         state.installed_metadata = Some(metadata.clone());
-        Ok(metadata)
+        Ok((metadata, caused_self_bump))
+    }
+
+    /// Ensure the scoped token is registered and advance `req.capability_epoch` ONLY when this
+    /// broker's own expiry-narrowing token refresh caused the `capability_epoch` increment.
+    /// Any external revocation or narrowing bump still fails closed with `SdkError::StaleEpoch`.
+    async fn prepare_broker_request(&self, req: &mut HttpBrokerRequest) -> Result<(), SdkError> {
+        if req.secret_handle.as_ref() != Some(&self.registration.secret_handle) {
+            return Ok(());
+        }
+        let (token, version) = self
+            .chain
+            .resolve_versioned()
+            .await
+            .map_err(SdkError::from)?;
+        let mut state = self.register_state.lock().await;
+
+        let epoch_before = self.http_broker.epochs().current().capability_epoch;
+        let expected_unrevoked = CapabilityEpoch::initial()
+            .as_u64()
+            .saturating_add(state.self_inflicted_epoch_bumps);
+        if epoch_before.as_u64() != expected_unrevoked {
+            state.static_initial_unrevoked = false;
+        }
+        let req_matched_live_before = req.capability_epoch == epoch_before;
+
+        let (_meta, caused_self_bump) = self
+            .install_versioned_token_locked(&mut state, &token, version)
+            .map_err(SdkError::from)?;
+
+        if req_matched_live_before && caused_self_bump {
+            req.capability_epoch = req
+                .capability_epoch
+                .checked_next()
+                .map_err(SdkError::from)?;
+        } else if state.static_initial_unrevoked
+            && state.self_inflicted_epoch_bumps > 0
+            && req.capability_epoch == CapabilityEpoch::initial()
+        {
+            let adjusted = CapabilityEpoch::initial()
+                .as_u64()
+                .saturating_add(state.self_inflicted_epoch_bumps);
+            req.capability_epoch = CapabilityEpoch::new(adjusted);
+        }
+        Ok(())
     }
 
     /// Force invalidation of the cached bearer token (e.g., after an upstream `401`) so the next
@@ -345,20 +462,19 @@ impl VertexAuthBroker {
 
 #[async_trait]
 impl HttpCredentialBroker for VertexAuthBroker {
-    async fn execute_http(&self, req: HttpBrokerRequest) -> Result<HttpBrokerResponse, SdkError> {
-        if req.secret_handle.as_ref() == Some(&self.registration.secret_handle) {
-            let _meta = self.ensure_registered().await.map_err(SdkError::from)?;
-        }
+    async fn execute_http(
+        &self,
+        mut req: HttpBrokerRequest,
+    ) -> Result<HttpBrokerResponse, SdkError> {
+        self.prepare_broker_request(&mut req).await?;
         self.http_broker.execute_http(req).await
     }
 
     async fn execute_http_stream(
         &self,
-        req: HttpBrokerRequest,
+        mut req: HttpBrokerRequest,
     ) -> Result<HttpBrokerStreamResponse, SdkError> {
-        if req.secret_handle.as_ref() == Some(&self.registration.secret_handle) {
-            let _meta = self.ensure_registered().await.map_err(SdkError::from)?;
-        }
+        self.prepare_broker_request(&mut req).await?;
         self.http_broker.execute_http_stream(req).await
     }
 }

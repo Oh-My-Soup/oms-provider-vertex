@@ -714,32 +714,69 @@ fn reject_forbidden_segment_patterns(field: &str, raw: &str) -> Result<(), Verte
     Ok(())
 }
 
+fn has_url_path_traversal(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    path.split('/').any(|seg| seg == ".." || seg == ".")
+        || path.contains('\\')
+        || lower.contains("%2e")
+        || lower.contains("%2f")
+        || lower.contains("%5c")
+        || lower.contains("%00")
+}
+
 fn resolve_vertex_base_url(config: &VertexGeminiConfig) -> Result<String, VertexError> {
     let api_version = validate_api_version(&config.api_version)?;
 
     if let Some(ref raw_override) = config.endpoint_override {
+        // The URL is not shown in errors, because it can contain a password or a key.
+        if raw_override.bytes().any(|byte| byte.is_ascii_control()) {
+            return Err(VertexError::InvalidConfig(
+                "endpoint_override must not contain ASCII control characters".to_owned(),
+            ));
+        }
         let trimmed = raw_override.trim();
         if trimmed.is_empty() {
             return Err(VertexError::InvalidConfig(
                 "endpoint_override must not be empty when set".to_owned(),
             ));
         }
-        if let Some(after_scheme) = trimmed.split_once("://").map(|(_, rest)| rest) {
-            let path_and_more = after_scheme.split_once('/').map_or("", |(_, path)| path);
-            let raw_path = path_and_more.split(['?', '#']).next().unwrap_or("");
-            let lower_raw = raw_path.to_ascii_lowercase();
-            if raw_path.split('/').any(|seg| seg == "..")
-                || raw_path.contains('\\')
-                || lower_raw.contains("%2e")
-                || lower_raw.contains("%2f")
-                || lower_raw.contains("%5c")
-            {
-                return Err(VertexError::InvalidConfig(
-                    "endpoint_override path must not contain traversal segments".to_owned(),
-                ));
-            }
+        if trimmed.chars().any(char::is_whitespace) {
+            return Err(VertexError::InvalidConfig(
+                "endpoint_override must not contain whitespace".to_owned(),
+            ));
         }
-        // The URL is not shown, because it can contain a password or a key.
+        let Some((raw_scheme, after_scheme)) = trimmed.split_once("://") else {
+            return Err(VertexError::InvalidConfig(
+                "endpoint_override must begin with https:// or http://".to_owned(),
+            ));
+        };
+        if !(raw_scheme.eq_ignore_ascii_case("https") || raw_scheme.eq_ignore_ascii_case("http")) {
+            return Err(VertexError::InvalidConfig(format!(
+                "unsupported endpoint_override scheme `{raw_scheme}`; only https and http are permitted"
+            )));
+        }
+        let before_query_or_frag = after_scheme.split(['?', '#']).next().unwrap_or("");
+        if before_query_or_frag.contains('\\') {
+            return Err(VertexError::InvalidConfig(
+                "endpoint_override must not contain backslashes".to_owned(),
+            ));
+        }
+        let (raw_authority, raw_path) = before_query_or_frag
+            .split_once('/')
+            .map_or((before_query_or_frag, ""), |(authority, path)| {
+                (authority, path)
+            });
+        if raw_authority.contains('@') {
+            return Err(VertexError::InvalidConfig(
+                "endpoint_override must not contain embedded userinfo (user:pass@host)".to_owned(),
+            ));
+        }
+        if has_url_path_traversal(raw_path) {
+            return Err(VertexError::InvalidConfig(
+                "endpoint_override path must not contain traversal segments".to_owned(),
+            ));
+        }
+
         let parsed = Url::parse(trimmed).map_err(|err| {
             VertexError::InvalidConfig(format!("invalid endpoint_override: {err}"))
         })?;
@@ -773,12 +810,7 @@ fn resolve_vertex_base_url(config: &VertexGeminiConfig) -> Result<String, Vertex
                     .to_owned(),
             ));
         }
-        let lower_path = parsed.path().to_ascii_lowercase();
-        if parsed.path().split('/').any(|segment| segment == "..")
-            || lower_path.contains("%2e")
-            || lower_path.contains("%2f")
-            || lower_path.contains("%5c")
-        {
+        if has_url_path_traversal(parsed.path()) {
             return Err(VertexError::InvalidConfig(
                 "endpoint_override path must not contain traversal segments".to_owned(),
             ));

@@ -9,7 +9,7 @@ use oms_provider_support::{
     ThinkingLoopDetector, ThinkingLoopKind,
 };
 
-use super::{EventSink, StreamAccumulator, append_text_part, append_thought_part};
+use super::{EventSink, StreamAccumulator, ThoughtOrigin, append_text_part, append_thought_part};
 use crate::error::VertexError;
 
 /// Upper bound on queued `thoughtSignature` entries held while [`StreamMarkupHealer`] buffers
@@ -107,20 +107,19 @@ impl StreamHookState {
         self.healer.is_some()
     }
 
-    /// Returns `true` while [`StreamMarkupHealer`] is holding back partial lookahead bytes or
-    /// currently inside an open leaked thinking section.
+    /// Returns `true` while [`StreamMarkupHealer`] holds lookahead bytes or remains in any
+    /// non-prose state (leaked thinking block, `DSML` envelope, Harmony tool body, or Harmony
+    /// prefix/channel header), including states whose internal lookahead buffer is currently empty.
     pub(super) fn is_healer_buffering(&self) -> bool {
-        self.healer
-            .as_ref()
-            .is_some_and(|healer| healer.buffered_len() > 0 || healer.in_thinking())
+        self.healer.as_ref().is_some_and(healer_is_pending)
     }
 
-    /// Returns `true` while [`StreamMarkupHealer`] holds lookahead bytes outside an open thinking
-    /// section (bytes that could flush as visible `text_delta`).
+    /// Returns `true` only while [`StreamMarkupHealer`] holds buffered bytes outside suppressed
+    /// non-prose states that would actually flush as visible `text_delta`.
     pub(super) fn healer_has_holdback(&self) -> bool {
         self.healer
             .as_ref()
-            .is_some_and(|healer| healer.buffered_len() > 0 && !healer.in_thinking())
+            .is_some_and(healer_has_visible_holdback)
     }
 
     /// Returns `true` when one or more `thoughtSignature` values are queued awaiting visible text
@@ -238,17 +237,19 @@ impl StreamHookState {
         signature: String,
         allow_coalesce: bool,
     ) -> Option<PendingTextSignature> {
-        let effective_allow_coalesce = allow_coalesce && !self.buffered_text_forbid_coalesce;
         let has_holdback = self.healer_has_holdback();
-        if has_holdback
-            && allow_coalesce
-            && (self.holdback_tail_signature.as_deref() == Some(signature.as_str())
+        if allow_coalesce
+            && (has_holdback && self.holdback_tail_signature.as_deref() == Some(signature.as_str())
                 || self.pending_text_signatures.back().is_some_and(|pending| {
-                    pending.attaches_to_flushed_tail && pending.signature == signature
+                    pending.signature == signature
+                        && (!has_holdback || pending.attaches_to_flushed_tail)
                 }))
         {
             return None;
         }
+        let effective_allow_coalesce = allow_coalesce
+            && !self.buffered_text_forbid_coalesce
+            && (has_holdback || !self.is_healer_buffering());
         if has_holdback {
             self.holdback_tail_signature = None;
         }
@@ -300,13 +301,15 @@ impl StreamHookState {
         self.pending_text_signatures.drain(..).collect()
     }
 
-    /// Flush buffered text in [`StreamMarkupHealer`] (e.g. before a `thought`, `functionCall`, or
-    /// non-coalescing part boundary), checking any flushed thinking delta for loops.
+    /// Flush buffered text in [`StreamMarkupHealer`] and reset it back to initial `VisibleProse`
+    /// state (column-0 indent, unescaped, no unclosed code spans) at part boundaries or stream EOF,
+    /// checking any flushed thinking delta for loops.
     pub(super) fn flush_healer(&mut self) -> Result<Option<StreamHealChunk>, VertexError> {
         let Some(ref mut healer) = self.healer else {
             return Ok(None);
         };
         let tail = healer.flush();
+        healer.reset();
         self.holdback_contains_signed_bytes = false;
         if !tail.thinking_delta.is_empty() {
             self.inspect_thinking(&tail.thinking_delta)?;
@@ -372,7 +375,13 @@ pub(super) async fn ingest_healed_text_part(
                 delta: healed.thinking_delta.clone(),
             })
             .await?;
-            append_thought_part(&mut acc.parts, &healed.thinking_delta, None, true);
+            append_thought_part(
+                &mut acc.parts,
+                &healed.thinking_delta,
+                None,
+                ThoughtOrigin::Healed,
+                true,
+            );
         }
 
         if !acc.hooks.is_healer_buffering() {
@@ -393,7 +402,7 @@ pub(super) async fn ingest_healed_text_part(
                 let sig_allow_coalesce = if drained_any_pending {
                     allow_coalesce
                 } else {
-                    effective_allow_coalesce
+                    effective_allow_coalesce && healed.stripped_tokens == 0
                 };
                 append_text_part(&mut acc.parts, "", Some(sig), sig_allow_coalesce);
             }
@@ -411,10 +420,13 @@ pub(super) async fn ingest_healed_text_part(
         }
 
         if let Some(sig) = thought_sig {
-            if let Some(evicted) =
-                acc.hooks
-                    .stash_buffered_text_signature(sig, allow_coalesce, currently_holding_back)
-            {
+            let sig_allow_coalesce =
+                allow_coalesce && currently_holding_back && healed.stripped_tokens == 0;
+            if let Some(evicted) = acc.hooks.stash_buffered_text_signature(
+                sig,
+                sig_allow_coalesce,
+                currently_holding_back,
+            ) {
                 append_text_part(
                     &mut acc.parts,
                     "",
@@ -456,7 +468,13 @@ pub(super) async fn emit_healed_chunk(
             delta: healed.thinking_delta.clone(),
         })
         .await?;
-        append_thought_part(&mut acc.parts, &healed.thinking_delta, None, true);
+        append_thought_part(
+            &mut acc.parts,
+            &healed.thinking_delta,
+            None,
+            ThoughtOrigin::Healed,
+            true,
+        );
     }
     for earlier_sig in earlier_pending_sigs {
         append_text_part(
@@ -529,4 +547,32 @@ pub(super) async fn flush_healer_into_parts(
         emit_healed_flush(acc, tail, sink).await?;
     }
     Ok(())
+}
+
+fn healer_is_pending(healer: &StreamMarkupHealer) -> bool {
+    if healer.buffered_len() > 0 || healer.in_thinking() {
+        return true;
+    }
+    // `StreamMarkupHealer` can remain in non-prose suppression/prefix states (`InDsmlEnvelope`,
+    // `HarmonyToolBody`, `HarmonyAfterStart`, `HarmonyAfterAssistant`, `HarmonyChannelHeader`)
+    // with an empty lookahead buffer. Probing a clone with an ordinary visible byte (`"x"`)
+    // distinguishes every visible prose/code state (which passes `"x"` through verbatim with zero
+    // stripped tokens and zero holdback) from all pending non-prose states.
+    let mut probe = healer.clone();
+    let probed = probe.push("x");
+    probed.text_delta != "x"
+        || probed.stripped_tokens > 0
+        || !probed.thinking_delta.is_empty()
+        || probe.buffered_len() > 0
+}
+
+fn healer_has_visible_holdback(healer: &StreamMarkupHealer) -> bool {
+    if healer.in_thinking() {
+        return false;
+    }
+    if healer.buffered_len() == 0 && !healer_is_pending(healer) {
+        return false;
+    }
+    let mut probe = healer.clone();
+    !probe.flush().text_delta.is_empty()
 }

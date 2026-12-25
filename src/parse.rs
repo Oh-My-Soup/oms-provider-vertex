@@ -12,7 +12,10 @@ use oms_contracts::{
     TurnId,
 };
 pub use oms_provider_support::is_sse_response;
-use oms_provider_support::{SseDecoder, SseUtf8Error, scrub_error_label, scrub_error_message};
+use oms_provider_support::{
+    MAX_SSE_BODY_BYTES, MAX_SSE_LINE_BYTES, SseBodyError, SseDecoder, SseFrame, SseUtf8Error,
+    scrub_error_label, scrub_error_message,
+};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
@@ -51,11 +54,21 @@ enum ExplicitIdField {
     Explicit(String),
 }
 
+/// Distinguishes native Vertex `thought: true` parts from leaked reasoning routed out of visible
+/// text by [`oms_provider_support::StreamMarkupHealer`] so healer-routed text can never coalesce
+/// into or steal a verbatim `thoughtSignature` from native thought parts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ThoughtOrigin {
+    Native,
+    Healed,
+}
+
 #[derive(Debug, Clone)]
 enum PartState {
     Thought {
         text: String,
         thought_signature: Option<String>,
+        origin: ThoughtOrigin,
     },
     Text {
         text: String,
@@ -109,6 +122,8 @@ pub struct VertexSseParser {
     decoder: SseDecoder,
     acc: StreamAccumulator,
     done: bool,
+    total_bytes: usize,
+    current_line_bytes: usize,
 }
 
 impl VertexSseParser {
@@ -123,6 +138,8 @@ impl VertexSseParser {
             decoder: SseDecoder::default(),
             acc: StreamAccumulator::with_hooks(hooks),
             done: false,
+            total_bytes: 0,
+            current_line_bytes: 0,
         }
     }
 
@@ -152,9 +169,28 @@ impl VertexSseParser {
             return Ok(self.done);
         }
 
+        self.total_bytes = self.total_bytes.saturating_add(chunk.len());
+        if self.total_bytes > MAX_SSE_BODY_BYTES {
+            return Err(sse_limit_error(SseBodyError::BodyTooLong {
+                length: self.total_bytes,
+            }));
+        }
+        for &byte in chunk {
+            if byte == b'\n' || byte == b'\r' {
+                if self.current_line_bytes > MAX_SSE_LINE_BYTES {
+                    return Err(sse_limit_error(SseBodyError::LineTooLong {
+                        length: self.current_line_bytes,
+                    }));
+                }
+                self.current_line_bytes = 0;
+            } else {
+                self.current_line_bytes = self.current_line_bytes.saturating_add(1);
+            }
+        }
+
         self.decoder.push(chunk);
         while let Some(frame) = self.decoder.next_frame().map_err(sse_utf8_error)? {
-            if process_sse_data(&frame.data, &mut self.acc, ctx, id_alloc, sink).await? {
+            if self.process_frame(&frame, ctx, id_alloc, sink).await? {
                 self.done = true;
                 break;
             }
@@ -184,9 +220,13 @@ impl VertexSseParser {
         sink: &mut EventSink<'_>,
     ) -> Result<ProviderTurnResult, VertexError> {
         if !self.done {
+            if self.current_line_bytes > MAX_SSE_LINE_BYTES {
+                return Err(sse_limit_error(SseBodyError::LineTooLong {
+                    length: self.current_line_bytes,
+                }));
+            }
             if let Some(frame) = self.decoder.finish().map_err(sse_utf8_error)? {
-                self.done =
-                    process_sse_data(&frame.data, &mut self.acc, ctx, id_alloc, sink).await?;
+                self.done = self.process_frame(&frame, ctx, id_alloc, sink).await?;
             }
         }
 
@@ -205,6 +245,24 @@ impl VertexSseParser {
 
         finalize_turn(self.acc, ctx, replay_store, sink).await
     }
+
+    async fn process_frame(
+        &mut self,
+        frame: &SseFrame<'_>,
+        ctx: &ParseContext,
+        id_alloc: &LogicalCallIdAllocator,
+        sink: &mut EventSink<'_>,
+    ) -> Result<bool, VertexError> {
+        let length = frame.data.len();
+        if length > MAX_SSE_LINE_BYTES {
+            return Err(sse_limit_error(SseBodyError::FrameTooLong { length }));
+        }
+        process_sse_data(&frame.data, &mut self.acc, ctx, id_alloc, sink).await
+    }
+}
+
+fn sse_limit_error(error: SseBodyError) -> VertexError {
+    VertexError::MalformedResponse(error.describe("Google Vertex AI"))
 }
 
 fn sse_utf8_error(error: SseUtf8Error) -> VertexError {
@@ -284,6 +342,11 @@ pub async fn parse_vertex_stream_with_hooks(
     hooks: VertexStreamHooks,
     event_tx: &mpsc::Sender<ProviderEvent>,
 ) -> Result<ProviderTurnResult, VertexError> {
+    if sse_bytes.len() > MAX_SSE_BODY_BYTES {
+        return Err(sse_limit_error(SseBodyError::BodyTooLong {
+            length: sse_bytes.len(),
+        }));
+    }
     parse_vertex_chunks_with_hooks([sse_bytes], ctx, id_alloc, replay_store, hooks, event_tx).await
 }
 
@@ -349,6 +412,11 @@ pub(crate) async fn parse_vertex_body_with_sink(
     hooks: VertexStreamHooks,
     sink: &mut EventSink<'_>,
 ) -> Result<ProviderTurnResult, VertexError> {
+    if json_bytes.len() > MAX_SSE_BODY_BYTES {
+        return Err(sse_limit_error(SseBodyError::BodyTooLong {
+            length: json_bytes.len(),
+        }));
+    }
     let payload: Value = serde_json::from_slice(json_bytes).map_err(|error| {
         VertexError::MalformedResponse(format!("invalid Vertex JSON response body: {error}"))
     })?;
@@ -524,7 +592,13 @@ async fn ingest_part(
             .await?;
         }
 
-        append_thought_part(&mut acc.parts, piece, thought_sig, allow_coalesce);
+        append_thought_part(
+            &mut acc.parts,
+            piece,
+            thought_sig,
+            ThoughtOrigin::Native,
+            allow_coalesce,
+        );
         return Ok(());
     }
 
@@ -549,6 +623,7 @@ fn append_thought_part(
     parts: &mut Vec<PartState>,
     piece: &str,
     thought_sig: Option<String>,
+    origin: ThoughtOrigin,
     allow_coalesce: bool,
 ) {
     let can_coalesce = allow_coalesce
@@ -556,14 +631,17 @@ fn append_thought_part(
             parts.last(),
             Some(PartState::Thought {
                 thought_signature: existing_sig,
+                origin: existing_origin,
                 ..
-            }) if existing_sig.is_none() || existing_sig == &thought_sig
+            }) if *existing_origin == origin
+                && (existing_sig.is_none() || existing_sig == &thought_sig)
         );
 
     if can_coalesce {
         if let Some(PartState::Thought {
             text,
             thought_signature,
+            ..
         }) = parts.last_mut()
         {
             text.push_str(piece);
@@ -575,6 +653,7 @@ fn append_thought_part(
         parts.push(PartState::Thought {
             text: piece.to_owned(),
             thought_signature: thought_sig,
+            origin,
         });
     }
 }
@@ -746,6 +825,7 @@ async fn finalize_turn(
             PartState::Thought {
                 text,
                 thought_signature,
+                ..
             } => {
                 if let Some(ref sig) = thought_signature {
                     signed_parts.push(VertexSignedPartRecord {
