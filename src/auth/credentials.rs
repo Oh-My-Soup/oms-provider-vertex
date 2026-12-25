@@ -8,6 +8,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use oms_provider_support::scrub_error_label;
 use serde::Deserialize;
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
@@ -120,18 +121,25 @@ pub enum AdcCredentials {
     AuthorizedUser(AuthorizedUserCredentials),
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, ZeroizeOnDrop)]
 struct RawAdcFile {
     #[serde(rename = "type")]
+    #[zeroize(skip)]
     credential_type: Option<String>,
+    #[zeroize(skip)]
     client_email: Option<String>,
     private_key: Option<String>,
+    #[zeroize(skip)]
     private_key_id: Option<String>,
+    #[zeroize(skip)]
     token_uri: Option<String>,
+    #[zeroize(skip)]
     project_id: Option<String>,
+    #[zeroize(skip)]
     client_id: Option<String>,
     client_secret: Option<String>,
     refresh_token: Option<String>,
+    #[zeroize(skip)]
     quota_project_id: Option<String>,
 }
 
@@ -181,7 +189,7 @@ pub fn parse_adc_credentials_json(bytes: &[u8]) -> Result<AdcCredentials, Vertex
         )));
     }
 
-    let raw: RawAdcFile = serde_json::from_slice(bytes).map_err(|err| {
+    let mut raw: RawAdcFile = serde_json::from_slice(bytes).map_err(|err| {
         VertexError::Auth(format!(
             "invalid GCP credentials JSON (line {}, column {})",
             err.line(),
@@ -191,17 +199,17 @@ pub fn parse_adc_credentials_json(bytes: &[u8]) -> Result<AdcCredentials, Vertex
 
     let cred_type = raw
         .credential_type
-        .as_deref()
-        .map(str::trim)
+        .take()
+        .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
         .ok_or_else(|| {
             VertexError::Auth("GCP credentials JSON is missing required `type` field".to_owned())
         })?;
 
-    match cred_type {
+    match cred_type.as_str() {
         "service_account" => {
-            let client_email = required_trimmed_field(raw.client_email, "client_email")?;
-            let private_key_raw = raw.private_key.ok_or_else(|| {
+            let client_email = required_trimmed_field(raw.client_email.take(), "client_email")?;
+            let private_key_raw = raw.private_key.take().ok_or_else(|| {
                 VertexError::Auth(
                     "service_account credentials missing required `private_key`".to_owned(),
                 )
@@ -215,25 +223,26 @@ pub fn parse_adc_credentials_json(bytes: &[u8]) -> Result<AdcCredentials, Vertex
             Ok(AdcCredentials::ServiceAccount(ServiceAccountCredentials {
                 client_email,
                 private_key,
-                private_key_id: optional_trimmed_field(raw.private_key_id),
-                token_uri: optional_trimmed_field(raw.token_uri),
-                project_id: optional_trimmed_field(raw.project_id),
+                private_key_id: optional_trimmed_field(raw.private_key_id.take()),
+                token_uri: optional_trimmed_field(raw.token_uri.take()),
+                project_id: optional_trimmed_field(raw.project_id.take()),
             }))
         }
         "authorized_user" => {
-            let client_id = required_trimmed_field(raw.client_id, "client_id")?;
-            let client_secret = required_secret_field(raw.client_secret, "client_secret")?;
-            let refresh_token = required_secret_field(raw.refresh_token, "refresh_token")?;
+            let client_id = required_trimmed_field(raw.client_id.take(), "client_id")?;
+            let client_secret = required_secret_field(raw.client_secret.take(), "client_secret")?;
+            let refresh_token = required_secret_field(raw.refresh_token.take(), "refresh_token")?;
             Ok(AdcCredentials::AuthorizedUser(AuthorizedUserCredentials {
                 client_id,
                 client_secret,
                 refresh_token,
-                quota_project_id: optional_trimmed_field(raw.quota_project_id),
-                token_uri: optional_trimmed_field(raw.token_uri),
+                quota_project_id: optional_trimmed_field(raw.quota_project_id.take()),
+                token_uri: optional_trimmed_field(raw.token_uri.take()),
             }))
         }
         other => Err(VertexError::Auth(format!(
-            "unsupported GCP ADC credential type `{other}` (expected `service_account` or `authorized_user`)"
+            "unsupported GCP ADC credential type `{}` (expected `service_account` or `authorized_user`)",
+            scrub_error_label(other)
         ))),
     }
 }
@@ -268,7 +277,7 @@ pub fn default_adc_credentials_path(env: &dyn VertexEnv) -> Option<PathBuf> {
 }
 
 /// Validate a raw `OAuth2` bearer access token fail-closed against empty values, control characters
-/// (`CR`, `LF`, `NUL`), whitespace, and excessive size.
+/// (`CR`, `LF`, `NUL`), whitespace, non-ASCII bytes, and excessive size.
 pub(super) fn validate_bearer_token(
     raw: &str,
     source_label: &str,
@@ -284,9 +293,9 @@ pub(super) fn validate_bearer_token(
             "GCP bearer token from {source_label} exceeds maximum length of {MAX_BEARER_TOKEN_BYTES} bytes"
         )));
     }
-    if trimmed.bytes().any(|byte| byte <= 0x20 || byte == 0x7F) {
+    if trimmed.bytes().any(|byte| !byte.is_ascii_graphic()) {
         return Err(VertexError::Auth(format!(
-            "GCP bearer token from {source_label} contains forbidden whitespace or control characters"
+            "GCP bearer token from {source_label} contains forbidden whitespace, control, or non-ASCII characters"
         )));
     }
     Ok(Zeroizing::new(trimmed.to_owned()))

@@ -49,7 +49,7 @@ impl fmt::Display for SignedJwtAssertion {
 
 impl SignedJwtAssertion {
     /// Borrow the compact JWS (`header.payload.signature`) for internal `OAuth2` form encoding.
-    pub(crate) fn as_str(&self) -> &str {
+    pub(super) fn as_str(&self) -> &str {
         self.compact.as_str()
     }
 }

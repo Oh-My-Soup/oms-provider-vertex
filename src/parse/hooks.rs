@@ -1,12 +1,18 @@
 //! Optional streaming hooks integrating [`StreamMarkupHealer`] and [`ThinkingLoopDetector`]
 //! from `oms-provider-support` into Vertex AI response parsing (Wave 2A `P1-04`).
 
+use std::collections::VecDeque;
+
 use oms_provider_support::{
     StreamHealChunk, StreamHealConfig, StreamMarkupHealer, ThinkingLoopConfig,
     ThinkingLoopDetector, ThinkingLoopKind,
 };
 
 use crate::error::VertexError;
+
+/// Upper bound on queued `thoughtSignature` entries held while [`StreamMarkupHealer`] buffers
+/// partial markup or thinking-only sections (`CS-37`).
+const MAX_PENDING_TEXT_SIGNATURES: usize = 1_024;
 
 /// Optional streaming defense hooks attached to [`crate::VertexGeminiProvider`] or
 /// [`crate::VertexSseParser`].
@@ -60,7 +66,7 @@ impl VertexStreamHooks {
 pub(super) struct StreamHookState {
     healer: Option<StreamMarkupHealer>,
     loop_detector: Option<ThinkingLoopDetector>,
-    pending_text_signature: Option<String>,
+    pending_text_signatures: VecDeque<String>,
 }
 
 impl StreamHookState {
@@ -68,12 +74,26 @@ impl StreamHookState {
         Self {
             healer: hooks.stream_heal.map(StreamMarkupHealer::with_config),
             loop_detector: hooks.thinking_loop.map(ThinkingLoopDetector::new),
-            pending_text_signature: None,
+            pending_text_signatures: VecDeque::new(),
         }
     }
 
     pub(super) const fn has_healer(&self) -> bool {
         self.healer.is_some()
+    }
+
+    /// Returns `true` while [`StreamMarkupHealer`] is holding back partial lookahead bytes or
+    /// currently inside an open leaked thinking section.
+    pub(super) fn is_healer_buffering(&self) -> bool {
+        self.healer
+            .as_ref()
+            .is_some_and(|healer| healer.buffered_len() > 0 || healer.in_thinking())
+    }
+
+    /// Returns `true` when one or more `thoughtSignature` values are queued awaiting visible text
+    /// or flush.
+    pub(super) fn has_pending_text_signatures(&self) -> bool {
+        !self.pending_text_signatures.is_empty()
     }
 
     /// Inspect a native `thought: true` delta with [`ThinkingLoopDetector`], failing closed on loop.
@@ -108,14 +128,21 @@ impl StreamHookState {
         Ok(Some(chunk))
     }
 
-    /// Hold onto a `thoughtSignature` received while [`StreamMarkupHealer`] buffered its text.
-    pub(super) fn stash_text_signature(&mut self, signature: String) {
-        self.pending_text_signature = Some(signature);
+    /// Enqueue a `thoughtSignature` received while [`StreamMarkupHealer`] buffered its text in
+    /// FIFO order, returning an evicted oldest signature only if the bounded queue is at capacity.
+    pub(super) fn stash_text_signature(&mut self, signature: String) -> Option<String> {
+        let evicted = if self.pending_text_signatures.len() >= MAX_PENDING_TEXT_SIGNATURES {
+            self.pending_text_signatures.pop_front()
+        } else {
+            None
+        };
+        self.pending_text_signatures.push_back(signature);
+        evicted
     }
 
-    /// Take any stashed `thoughtSignature` waiting for healed visible text.
-    pub(super) fn take_pending_text_signature(&mut self) -> Option<String> {
-        self.pending_text_signature.take()
+    /// Drain all stashed `thoughtSignature` values in chronological FIFO order.
+    pub(super) fn drain_pending_text_signatures(&mut self) -> Vec<String> {
+        self.pending_text_signatures.drain(..).collect()
     }
 
     /// Flush buffered text in [`StreamMarkupHealer`] (e.g. before a `thought`, `functionCall`, or

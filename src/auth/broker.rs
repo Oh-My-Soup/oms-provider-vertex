@@ -1,14 +1,7 @@
 //! Redacted, zeroize-on-drop [`VertexAccessToken`], [`ScopedHttpCredentialBroker`] registration,
 //! and dynamic [`VertexAuthBroker`] (RFC-0001 R19, B5; Wave 2A `P1-04`).
 
-use std::{
-    fmt,
-    path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-};
+use std::{fmt, path::PathBuf, sync::Arc};
 
 use async_trait::async_trait;
 use oms_contracts::{
@@ -17,6 +10,7 @@ use oms_contracts::{
 };
 use oms_sdk::{HttpBrokerStreamResponse, HttpCredentialBroker, SdkError};
 use oms_security_runtime::{BrokerSecretEntry, ScopedHttpCredentialBroker, canonical_origin};
+use tokio::sync::Mutex;
 use url::Url;
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
@@ -260,6 +254,12 @@ impl VertexAccessToken {
     }
 }
 
+#[derive(Debug, Default)]
+struct RegisteredBrokerState {
+    installed_version: u64,
+    installed_metadata: Option<VertexTokenMetadata>,
+}
+
 /// Dynamic [`HttpCredentialBroker`] combining [`VertexAuthChain`] with
 /// [`ScopedHttpCredentialBroker`] so Vertex AI requests automatically refresh and register bearer
 /// tokens strictly at the scoped broker boundary (`R19`, `B5`).
@@ -267,7 +267,7 @@ pub struct VertexAuthBroker {
     chain: Arc<VertexAuthChain>,
     http_broker: Arc<ScopedHttpCredentialBroker>,
     registration: VertexBrokerRegistration,
-    registered_version: Arc<AtomicU64>,
+    register_state: Mutex<RegisteredBrokerState>,
 }
 
 impl fmt::Debug for VertexAuthBroker {
@@ -292,7 +292,7 @@ impl VertexAuthBroker {
             chain,
             http_broker,
             registration,
-            registered_version: Arc::new(AtomicU64::new(0)),
+            register_state: Mutex::new(RegisteredBrokerState::default()),
         }
     }
 
@@ -308,26 +308,37 @@ impl VertexAuthBroker {
 
     /// Ensure a fresh GCP bearer token is resolved and registered in the underlying
     /// [`ScopedHttpCredentialBroker`].
+    ///
+    /// Registration is serialized and strictly monotonic by token version so an older concurrent
+    /// task can never overwrite a fresher token or trigger a spurious `capability_epoch` bump.
     pub async fn ensure_registered(&self) -> Result<VertexTokenMetadata, VertexError> {
         let (token, version) = self.chain.resolve_versioned().await?;
-        let previous = self.registered_version.load(Ordering::Acquire);
-        if previous == version && version != 0 {
-            return Ok(VertexTokenMetadata {
-                secret_handle: self.registration.secret_handle.clone(),
-                source: token.source().clone(),
-                expires_at_unix_ms: token.expires_at_unix_ms(),
-                quota_project_id: token.quota_project_id().map(ToOwned::to_owned),
-            });
+        self.install_versioned_token(&token, version).await
+    }
+
+    async fn install_versioned_token(
+        &self,
+        token: &VertexAccessToken,
+        version: u64,
+    ) -> Result<VertexTokenMetadata, VertexError> {
+        let mut state = self.register_state.lock().await;
+        if version <= state.installed_version {
+            if let Some(ref metadata) = state.installed_metadata {
+                return Ok(metadata.clone());
+            }
         }
         let metadata = token.register_into_broker(&self.http_broker, &self.registration)?;
-        self.registered_version.store(version, Ordering::Release);
+        state.installed_version = version;
+        state.installed_metadata = Some(metadata.clone());
         Ok(metadata)
     }
 
     /// Force invalidation of the cached bearer token (e.g., after an upstream `401`) so the next
     /// request resolves and registers a fresh token.
+    ///
+    /// Preserves the monotonic installed-version watermark so an older in-flight task holding a
+    /// pre-invalidation token cannot clobber a newer token installed after invalidation.
     pub async fn invalidate_token(&self) -> bool {
-        self.registered_version.store(0, Ordering::Release);
         self.chain.invalidate().await
     }
 }
@@ -349,5 +360,180 @@ impl HttpCredentialBroker for VertexAuthBroker {
             let _meta = self.ensure_registered().await.map_err(SdkError::from)?;
         }
         self.http_broker.execute_http_stream(req).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use oms_contracts::{CapabilityEpoch, LeaseEpoch, PolicyEpoch};
+    use oms_sdk::FixedClock;
+    use oms_security_runtime::LiveEpochFence;
+    use tokio::{
+        io::{AsyncReadExt as _, AsyncWriteExt as _},
+        net::TcpListener,
+    };
+
+    use super::*;
+    use crate::auth::{
+        MapVertexEnv, ProcessCommandRunner, ReqwestVertexAuthTransport, VertexAuthChainOptions,
+    };
+
+    #[tokio::test]
+    async fn stale_token_version_does_not_clobber_newer_broker_entry_or_bump_capability_epoch() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+        let addr = listener.local_addr().expect("mock addr");
+        let captured_auth = Arc::new(Mutex::new(Vec::<String>::new()));
+        let captured_srv = captured_auth.clone();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let mut buf = [0u8; 4096];
+                let read = stream.read(&mut buf).await.expect("read");
+                let req_text = String::from_utf8_lossy(&buf[..read]);
+                for line in req_text.lines() {
+                    if let Some((key, value)) = line.split_once(':') {
+                        if key.eq_ignore_ascii_case("authorization") {
+                            captured_srv.lock().await.push(value.trim().to_owned());
+                        }
+                    }
+                }
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                stream.write_all(resp.as_bytes()).await.expect("write");
+            }
+        });
+
+        let config = VertexGeminiConfig::new(
+            "gcp-monotonic-proj",
+            crate::config::VertexLocation::Global,
+            "gemini-2.5-pro",
+            ProviderAccountAffinity::new("acct-monotonic").expect("acct"),
+            SecretHandleId::new("vertex-monotonic-handle").expect("handle"),
+        )
+        .with_endpoint_override(format!("http://{addr}/v1"));
+        let registration = VertexBrokerRegistration::for_config(&config).expect("registration");
+
+        let epochs = LiveEpochFence::initial();
+        let scoped_broker = Arc::new(ScopedHttpCredentialBroker::new(epochs.clone()).expect("br"));
+        let chain = Arc::new(VertexAuthChain::new(
+            Arc::new(MapVertexEnv::new()),
+            Arc::new(ReqwestVertexAuthTransport::new().expect("transport")),
+            Arc::new(ProcessCommandRunner),
+            Arc::new(FixedClock::new(1_700_000_000_000)),
+            VertexAuthChainOptions::new(),
+        ));
+        let auth_broker = VertexAuthBroker::new(chain, scoped_broker.clone(), registration);
+
+        let now_ms = oms_sdk::Clock::now_unix_ms(&oms_sdk::SystemClock);
+        let stale_v1 = VertexAccessToken::new(
+            Zeroizing::new("ya29.STALE_TOKEN_VERSION_ONE".to_owned()),
+            Some(now_ms.saturating_add(60_000)),
+            VertexAuthSource::GceMetadata,
+            None,
+        );
+        let fresh_v2 = VertexAccessToken::new(
+            Zeroizing::new("ya29.FRESH_TOKEN_VERSION_TWO".to_owned()),
+            Some(now_ms.saturating_add(3_600_000)),
+            VertexAuthSource::GceMetadata,
+            None,
+        );
+        let newer_v3 = VertexAccessToken::new(
+            Zeroizing::new("ya29.NEWER_TOKEN_VERSION_THREE".to_owned()),
+            Some(now_ms.saturating_add(7_200_000)),
+            VertexAuthSource::GceMetadata,
+            None,
+        );
+
+        // Newer version 2 installs first.
+        let meta_v2 = auth_broker
+            .install_versioned_token(&fresh_v2, 2)
+            .await
+            .expect("install v2");
+        assert_eq!(meta_v2.expires_at_unix_ms, fresh_v2.expires_at_unix_ms());
+        assert_eq!(
+            epochs.current().capability_epoch,
+            CapabilityEpoch::initial()
+        );
+
+        // Stale out-of-order version 1 (with narrower expiry) is skipped and never narrows expiry
+        // or bumps capability_epoch.
+        let meta_after_stale = auth_broker
+            .install_versioned_token(&stale_v1, 1)
+            .await
+            .expect("skip stale v1");
+        assert_eq!(meta_after_stale, meta_v2);
+        assert_eq!(
+            epochs.current().capability_epoch,
+            CapabilityEpoch::initial()
+        );
+
+        // Invalidation must preserve the monotonic watermark so stale v1/v2 still cannot install.
+        let _ = auth_broker.invalidate_token().await;
+        let meta_after_inval_stale = auth_broker
+            .install_versioned_token(&stale_v1, 1)
+            .await
+            .expect("skip stale v1 post invalidation");
+        assert_eq!(meta_after_inval_stale, meta_v2);
+        assert_eq!(
+            epochs.current().capability_epoch,
+            CapabilityEpoch::initial()
+        );
+
+        let endpoint_url = config
+            .endpoint_url_for_model("gemini-2.5-pro")
+            .expect("endpoint")
+            .to_string();
+        let make_req = || HttpBrokerRequest {
+            method: "POST".to_owned(),
+            url: endpoint_url.clone(),
+            headers: BTreeMap::new(),
+            body: Vec::new(),
+            secret_handle: Some(config.secret_handle.clone()),
+            credential_header: Some("authorization".to_owned()),
+            credential_prefix: Some("Bearer ".to_owned()),
+            credential_scope: Some(CredentialScope {
+                provider_instance: PROVIDER_MODULE_ID.to_owned(),
+                account: config.account_affinity.clone(),
+            }),
+            redirect_policy: RedirectPolicy::DenyAll,
+            timeout_ms: 5_000,
+            lease_epoch: LeaseEpoch::initial(),
+            policy_epoch: PolicyEpoch::initial(),
+            capability_epoch: CapabilityEpoch::initial(),
+        };
+
+        // First request must still carry v2 (not stale v1) and succeed at initial capability_epoch.
+        scoped_broker
+            .execute_http(make_req())
+            .await
+            .expect("request with v2 succeeds without StaleEpoch");
+
+        // Strictly newer version 3 installs cleanly and serves subsequent requests.
+        let meta_v3 = auth_broker
+            .install_versioned_token(&newer_v3, 3)
+            .await
+            .expect("install v3");
+        assert_eq!(meta_v3.expires_at_unix_ms, newer_v3.expires_at_unix_ms());
+        assert_eq!(
+            epochs.current().capability_epoch,
+            CapabilityEpoch::initial()
+        );
+
+        scoped_broker
+            .execute_http(make_req())
+            .await
+            .expect("request with v3 succeeds without StaleEpoch");
+
+        server.await.expect("server join");
+        let observed = captured_auth.lock().await;
+        assert_eq!(
+            observed.as_slice(),
+            &[
+                "Bearer ya29.FRESH_TOKEN_VERSION_TWO".to_owned(),
+                "Bearer ya29.NEWER_TOKEN_VERSION_THREE".to_owned(),
+            ]
+        );
     }
 }

@@ -532,20 +532,36 @@ async fn ingest_part(
     if let Some(piece) = part.get("text").and_then(Value::as_str) {
         if acc.hooks.has_healer() {
             if piece.is_empty() {
-                flush_healer_into_parts(acc, sink).await?;
                 if let Some(sig) = thought_sig {
-                    append_text_part(&mut acc.parts, "", Some(sig), allow_coalesce);
+                    if acc.hooks.has_pending_text_signatures() || acc.hooks.is_healer_buffering() {
+                        if let Some(evicted) = acc.hooks.stash_text_signature(sig) {
+                            append_text_part(&mut acc.parts, "", Some(evicted), true);
+                        }
+                    } else {
+                        append_text_part(&mut acc.parts, "", Some(sig), allow_coalesce);
+                    }
                 }
             } else if let Some(healed) = acc.hooks.push_text(piece)? {
-                let effective_sig = if healed.text_delta.is_empty() {
-                    if let Some(sig) = thought_sig {
-                        acc.hooks.stash_text_signature(sig);
+                if healed.text_delta.is_empty() {
+                    if !healed.thinking_delta.is_empty() {
+                        sink.emit(ProviderEvent::ReasoningDelta {
+                            delta: healed.thinking_delta.clone(),
+                        })
+                        .await?;
+                        append_thought_part(&mut acc.parts, &healed.thinking_delta, None, true);
                     }
-                    None
+                    if let Some(sig) = thought_sig {
+                        if let Some(evicted) = acc.hooks.stash_text_signature(sig) {
+                            append_text_part(&mut acc.parts, "", Some(evicted), true);
+                        }
+                    }
                 } else {
-                    thought_sig.or_else(|| acc.hooks.take_pending_text_signature())
-                };
-                emit_healed_chunk(acc, healed, effective_sig, allow_coalesce, sink).await?;
+                    let mut text_sigs = acc.hooks.drain_pending_text_signatures();
+                    if let Some(sig) = thought_sig {
+                        text_sigs.push(sig);
+                    }
+                    emit_healed_chunk(acc, healed, text_sigs, allow_coalesce, sink).await?;
+                }
             }
             return Ok(());
         }
@@ -633,7 +649,7 @@ fn append_text_part(
 async fn emit_healed_chunk(
     acc: &mut StreamAccumulator,
     healed: StreamHealChunk,
-    text_sig: Option<String>,
+    mut text_sigs: Vec<String>,
     allow_coalesce: bool,
     sink: &mut EventSink<'_>,
 ) -> Result<(), VertexError> {
@@ -644,14 +660,25 @@ async fn emit_healed_chunk(
         .await?;
         append_thought_part(&mut acc.parts, &healed.thinking_delta, None, true);
     }
-    if !healed.text_delta.is_empty() || text_sig.is_some() {
-        if !healed.text_delta.is_empty() {
-            sink.emit(ProviderEvent::TextDelta {
-                delta: healed.text_delta.clone(),
-            })
-            .await?;
+    if healed.text_delta.is_empty() {
+        for sig in text_sigs {
+            append_text_part(&mut acc.parts, "", Some(sig), allow_coalesce);
         }
-        append_text_part(&mut acc.parts, &healed.text_delta, text_sig, allow_coalesce);
+    } else {
+        let attached_sig = text_sigs.pop();
+        for earlier_sig in text_sigs {
+            append_text_part(&mut acc.parts, "", Some(earlier_sig), true);
+        }
+        sink.emit(ProviderEvent::TextDelta {
+            delta: healed.text_delta.clone(),
+        })
+        .await?;
+        append_text_part(
+            &mut acc.parts,
+            &healed.text_delta,
+            attached_sig,
+            allow_coalesce,
+        );
     }
     Ok(())
 }
@@ -661,8 +688,8 @@ async fn flush_healer_into_parts(
     sink: &mut EventSink<'_>,
 ) -> Result<(), VertexError> {
     if let Some(tail) = acc.hooks.flush_healer()? {
-        let pending_sig = acc.hooks.take_pending_text_signature();
-        emit_healed_chunk(acc, tail, pending_sig, true, sink).await?;
+        let pending_sigs = acc.hooks.drain_pending_text_signatures();
+        emit_healed_chunk(acc, tail, pending_sigs, true, sink).await?;
     }
     Ok(())
 }
@@ -744,10 +771,12 @@ async fn finalize_turn(
 
     // Flush optional StreamMarkupHealer & ThinkingLoopDetector hooks on clean EOF.
     if let Some(tail) = acc.hooks.finish()? {
-        let pending_sig = acc.hooks.take_pending_text_signature();
-        emit_healed_chunk(&mut acc, tail, pending_sig, true, sink).await?;
-    } else if let Some(pending_sig) = acc.hooks.take_pending_text_signature() {
-        append_text_part(&mut acc.parts, "", Some(pending_sig), true);
+        let pending_sigs = acc.hooks.drain_pending_text_signatures();
+        emit_healed_chunk(&mut acc, tail, pending_sigs, true, sink).await?;
+    } else {
+        for pending_sig in acc.hooks.drain_pending_text_signatures() {
+            append_text_part(&mut acc.parts, "", Some(pending_sig), true);
+        }
     }
 
     // RFC-0001 B4: Validate all `functionCall` parts BEFORE emitting ToolCallProposed / Completed.

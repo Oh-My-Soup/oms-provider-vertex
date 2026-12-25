@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-use oms_provider_support::{scrub_error_message, scrub_raw_body_excerpt};
+use oms_provider_support::{scrub_error_label, scrub_error_message, scrub_raw_body_excerpt};
 use oms_sdk::{Clock, SystemClock};
 use oms_security_runtime::{
     MIN_REDACTED_KEY_BYTES, ProtectedSecret, ScopedHttpCredentialBroker, StreamingLiteralRedactor,
@@ -86,12 +86,14 @@ const EXPLICIT_TOKEN_ENV_VARS: &[&str] = &[
     "CLOUDSDK_AUTH_ACCESS_TOKEN",
 ];
 
-/// Trusted Google `OAuth2` hostnames permitted when a credential JSON specifies `token_uri`.
-const ALLOWED_GOOGLE_OAUTH_HOSTS: &[&str] = &[
-    "oauth2.googleapis.com",
-    "www.googleapis.com",
-    "accounts.google.com",
-    "sts.googleapis.com",
+/// Trusted Google `OAuth2` `(host, exact_path)` token endpoints permitted when a credential JSON
+/// specifies `token_uri` (`R19`, fail-closed against arbitrary Google API / GCS exfiltration).
+const ALLOWED_GOOGLE_OAUTH_ENDPOINTS: &[(&str, &str)] = &[
+    ("oauth2.googleapis.com", "/token"),
+    ("www.googleapis.com", "/oauth2/v4/token"),
+    ("www.googleapis.com", "/oauth2/v3/token"),
+    ("accounts.google.com", "/o/oauth2/token"),
+    ("sts.googleapis.com", "/v1/token"),
 ];
 
 /// Bounded options governing [`VertexAuthChain`] tiers, timeouts, and optional test overrides.
@@ -720,13 +722,14 @@ impl VertexAuthChain {
         body: &[u8],
         op_name: &str,
     ) -> Result<ParsedOAuthToken, VertexError> {
-        #[derive(Deserialize)]
+        #[derive(Deserialize, ZeroizeOnDrop)]
         struct RawTokenResponse {
             access_token: Option<String>,
+            #[zeroize(skip)]
             expires_in: Option<u64>,
         }
 
-        let parsed: RawTokenResponse = serde_json::from_slice(body).map_err(|err| {
+        let mut parsed: RawTokenResponse = serde_json::from_slice(body).map_err(|err| {
             VertexError::Auth(format!(
                 "{op_name} returned invalid JSON (line {}, column {})",
                 err.line(),
@@ -734,7 +737,7 @@ impl VertexAuthChain {
             ))
         })?;
 
-        let raw_token = Zeroizing::new(parsed.access_token.ok_or_else(|| {
+        let raw_token = Zeroizing::new(parsed.access_token.take().ok_or_else(|| {
             VertexError::Auth(format!("{op_name} response missing `access_token`"))
         })?);
         let access_token = validate_bearer_token(raw_token.as_str(), op_name)?;
@@ -765,16 +768,34 @@ impl VertexAuthChain {
         }
 
         let candidate = file_token_uri.unwrap_or(DEFAULT_OAUTH_TOKEN_URL);
+        if candidate.contains("..") {
+            return Err(VertexError::Auth(
+                "refusing untrusted OAuth2 `token_uri` containing path traversal".to_owned(),
+            ));
+        }
         let parsed = validate_endpoint_url(candidate, "token_uri")?;
         if parsed.scheme() != "https" {
             return Err(VertexError::Auth(
                 "GCP credentials `token_uri` must use https".to_owned(),
             ));
         }
+        if parsed.port_or_known_default() != Some(443) {
+            return Err(VertexError::Auth(
+                "refusing untrusted OAuth2 `token_uri` with non-default port (expected 443)"
+                    .to_owned(),
+            ));
+        }
+        if parsed.query().is_some() {
+            return Err(VertexError::Auth(
+                "refusing untrusted OAuth2 `token_uri` with query string".to_owned(),
+            ));
+        }
         let host = parsed.host_str().map_or_default(str::to_ascii_lowercase);
-        if !ALLOWED_GOOGLE_OAUTH_HOSTS.contains(&host.as_str()) {
+        let path = parsed.path();
+        if !ALLOWED_GOOGLE_OAUTH_ENDPOINTS.contains(&(host.as_str(), path)) {
             return Err(VertexError::Auth(format!(
-                "refusing untrusted OAuth2 `token_uri` host `{host}`"
+                "refusing untrusted OAuth2 `token_uri` endpoint `{}`",
+                scrub_error_label(&format!("{host}{path}"))
             )));
         }
         Ok(parsed.to_string())
