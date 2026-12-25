@@ -21,10 +21,10 @@ use oms_contracts::{
 };
 use oms_provider_support::encode_base64;
 use oms_provider_vertex::{
-    EncodeOptions, ImageEncodeError, InMemoryImagePayloadResolver, MAX_INLINE_IMAGE_BYTES,
-    MAX_VERTEX_FLEX_REQUEST_BYTES, MAX_VERTEX_STOP_SEQUENCES, VertexError, VertexGeminiConfig,
-    VertexGeminiProvider, VertexLocation, VertexServiceTier, VertexThinkingConfig,
-    encode_vertex_request_with_options, model_supports_flex_tier,
+    EncodeOptions, EncodedVertexRequest, ImageEncodeError, InMemoryImagePayloadResolver,
+    MAX_INLINE_IMAGE_BYTES, MAX_VERTEX_FLEX_REQUEST_BYTES, MAX_VERTEX_STOP_SEQUENCES, VertexError,
+    VertexGeminiConfig, VertexGeminiProvider, VertexLocation, VertexServiceTier,
+    VertexThinkingConfig, encode_vertex_request_with_options, model_supports_flex_tier,
     model_supports_function_response_parts,
 };
 use oms_sdk::{HttpCredentialBroker, Provider, SdkError};
@@ -554,17 +554,17 @@ async fn multimodal_image_ref_fails_closed_on_digest_and_degrades_unsupported_or
         )
     };
 
-    // 1. Non-content-addressed BlobRef fails closed.
-    let err_unhashed = encode_vertex_request_with_options(
+    // 1. A BlobRef that is not content-addressed degrades to placeholder text.
+    let unhashed_encoded = encode_vertex_request_with_options(
         &config,
-        &image_plan(non_hashed_ref, "image/png"),
+        &image_plan(non_hashed_ref.clone(), "image/png"),
         &EncodeOptions::new().with_image_resolver(&resolver),
     )
-    .unwrap_err();
-    assert!(matches!(
-        err_unhashed,
-        VertexError::ImageEncode(ImageEncodeError::NotContentAddressed { .. })
-    ));
+    .expect("a blob ref without a digest must degrade to placeholder text");
+    assert_eq!(
+        unhashed_encoded.body["contents"][0]["parts"][0],
+        json!({ "text": format!("[image_ref: image/png {non_hashed_ref}]") })
+    );
 
     // 2. Tampered SHA-256 digest fails closed.
     let err_digest = encode_vertex_request_with_options(
@@ -659,11 +659,11 @@ async fn multimodal_image_ref_fails_closed_on_digest_and_degrades_unsupported_or
 }
 
 #[test]
-fn multimodal_image_budget_keeps_newest_images_within_20_mib_and_degrades_oldest_to_placeholder() {
-    let eight_mib = 8 * 1024 * 1024;
-    let oldest_bytes = vec![0x11u8; eight_mib];
-    let middle_bytes = vec![0x22u8; eight_mib];
-    let newest_bytes = vec![0x33u8; eight_mib];
+fn multimodal_image_budget_keeps_newest_images_within_16_mib_and_degrades_oldest_to_placeholder() {
+    let five_mib = 5 * 1024 * 1024;
+    let oldest_bytes = vec![0x11u8; five_mib];
+    let middle_bytes = vec![0x22u8; five_mib];
+    let newest_bytes = vec![0x33u8; five_mib];
 
     let oldest_ref = sha256_blob_ref(&oldest_bytes);
     let middle_ref = sha256_blob_ref(&middle_bytes);
@@ -720,7 +720,7 @@ fn multimodal_image_budget_keeps_newest_images_within_20_mib_and_degrades_oldest
     let contents = encoded.body["contents"].as_array().unwrap();
     assert_eq!(contents.len(), 3);
 
-    // Oldest image exceeds the 20 MiB budget once the two newer 8 MiB images (16 MiB) are kept.
+    // The two newer images take 13.3 MiB of the 16 MiB after base64 encoding.
     assert_eq!(
         contents[0]["parts"][0],
         json!({ "text": format!("[image_ref: image/png {oldest_ref}]") })
@@ -742,6 +742,75 @@ fn multimodal_image_budget_keeps_newest_images_within_20_mib_and_degrades_oldest
         contents[2]["parts"][0]["inlineData"]["data"]
             .as_str()
             .is_some_and(|data| !data.is_empty())
+    );
+}
+
+#[test]
+fn an_image_that_does_not_fit_does_not_displace_smaller_older_images() {
+    let mib = 1024 * 1024;
+    let small = b"\x89PNG\r\n\x1a\nsmall".to_vec();
+    let middle = vec![0x44u8; 4 * mib];
+    let newest = vec![0x55u8; 9 * mib];
+    let small_ref = sha256_blob_ref(&small);
+    let middle_ref = sha256_blob_ref(&middle);
+    let newest_ref = sha256_blob_ref(&newest);
+
+    let mut resolver = InMemoryImagePayloadResolver::new();
+    resolver.insert(small_ref.clone(), small.clone());
+    resolver.insert(middle_ref.clone(), middle);
+    resolver.insert(newest_ref.clone(), newest);
+
+    let images = [&small_ref, &middle_ref, &newest_ref]
+        .map(|blob_ref| ContentBlock::ImageRef {
+            blob_ref: blob_ref.clone(),
+            media_type: "image/png".to_owned(),
+        })
+        .to_vec();
+    let encoded = encode_vertex_request_with_options(
+        &mock_config(),
+        &mk_plan(1, vec![mk_msg(1, None, 1, MessageRole::User, images)]),
+        &EncodeOptions::new().with_image_resolver(&resolver),
+    )
+    .unwrap();
+
+    let parts = &encoded.body["contents"][0]["parts"];
+    assert_eq!(parts[0]["inlineData"]["data"], json!(encode_base64(&small)));
+    assert_eq!(
+        parts[1],
+        json!({ "text": format!("[image_ref: image/png {middle_ref}]") })
+    );
+    assert!(parts[2]["inlineData"]["data"].is_string());
+}
+
+#[test]
+fn one_request_has_at_most_3000_images_and_the_newest_are_sent() {
+    let bytes = b"\x89PNG\r\n\x1a\ncount".to_vec();
+    let blob_ref = sha256_blob_ref(&bytes);
+    let mut resolver = InMemoryImagePayloadResolver::new();
+    resolver.insert(blob_ref.clone(), bytes);
+
+    let image = ContentBlock::ImageRef {
+        blob_ref: blob_ref.clone(),
+        media_type: "image/png".to_owned(),
+    };
+    let message = mk_msg(1, None, 1, MessageRole::User, vec![image; 3_001]);
+    let encoded = encode_vertex_request_with_options(
+        &mock_config(),
+        &mk_plan(1, vec![message]),
+        &EncodeOptions::new().with_image_resolver(&resolver),
+    )
+    .unwrap();
+
+    let parts = encoded.body["contents"][0]["parts"].as_array().unwrap();
+    assert_eq!(parts.len(), 3_001);
+    assert_eq!(
+        parts[0],
+        json!({ "text": format!("[image_ref: image/png {blob_ref}]") })
+    );
+    assert!(
+        parts[1..]
+            .iter()
+            .all(|part| part.get("inlineData").is_some())
     );
 }
 
@@ -983,7 +1052,8 @@ fn vertex_service_tier_gates_flex_by_location_model_and_20mb_body_and_priority_b
         );
     }
 
-    // 3. Global + Flex-supported model with two 10 MiB images (~28 MB base64 JSON > 20 MB cap) omits "flex".
+    // 3. Two 10 MiB images (about 28 MB of base64) keep "flex", because only one is sent. A text
+    //    above the 20 MB cap omits it.
     let ten_mib = 10 * 1024 * 1024;
     let img_a = vec![0x41u8; ten_mib];
     let img_b = vec![0x42u8; ten_mib];
@@ -1019,22 +1089,32 @@ fn vertex_service_tier_gates_flex_by_location_model_and_20mb_body_and_priority_b
         &EncodeOptions::new().with_image_resolver(&big_resolver),
     )
     .unwrap();
-    assert!(
-        big_encoded.body_bytes.len() > MAX_VERTEX_FLEX_REQUEST_BYTES,
-        "two 10 MiB base64 images should exceed 20 MB Flex cap, got {}",
-        big_encoded.body_bytes.len()
-    );
-    let big_flex_req = global_provider
-        .build_http_request_with_options(
-            &big_encoded,
-            &ModelRequestOptions::new().with_service_tier(ServiceTier::Slow),
-        )
-        .unwrap();
-    assert_eq!(
-        big_flex_req
+    let tier_of = |encoded: &EncodedVertexRequest| {
+        let options = ModelRequestOptions::new().with_service_tier(ServiceTier::Slow);
+        let request = global_provider
+            .build_http_request_with_options(encoded, &options)
+            .unwrap();
+        request
             .headers
             .get("x-vertex-ai-llm-shared-request-type")
-            .map(String::as_str),
+            .cloned()
+    };
+    assert_eq!(
+        tier_of(&big_encoded).as_deref(),
+        Some("flex"),
+        "images alone must not take the request over the 20 MB of Flex"
+    );
+
+    let mut long_plan = user_text_plan(&"x".repeat(MAX_VERTEX_FLEX_REQUEST_BYTES));
+    long_plan.model = "gemini-3-flash-preview".to_owned();
+    let long_encoded = encode_vertex_request_with_options(
+        global_provider.config(),
+        &long_plan,
+        &EncodeOptions::new(),
+    )
+    .unwrap();
+    assert_eq!(
+        tier_of(&long_encoded),
         None,
         "request body over 20 MB must omit flex header"
     );

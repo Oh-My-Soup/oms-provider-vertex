@@ -163,7 +163,7 @@ impl From<VertexError> for SdkError {
                 ref body_excerpt,
                 ..
             } => {
-                let context_overflow = status == 400 && is_vertex_context_overflow(body_excerpt);
+                let context_overflow = is_vertex_context_overflow(status, body_excerpt);
                 Self::ProviderRejected {
                     status,
                     retryable,
@@ -179,7 +179,7 @@ impl From<VertexError> for SdkError {
             } => {
                 let status = vertex_error_code_status(code.as_deref());
                 let retryable = crate::provider::is_retryable_vertex_error_code(code.as_deref());
-                let context_overflow = status == 400 && is_vertex_context_overflow(message);
+                let context_overflow = is_vertex_context_overflow(status, message);
                 Self::ProviderRejected {
                     status,
                     retryable,
@@ -220,18 +220,25 @@ fn vertex_error_code_status(code: Option<&str>) -> u16 {
         return status;
     }
     match raw.to_ascii_uppercase().as_str() {
-        "INVALID_ARGUMENT" => 400,
+        "INVALID_ARGUMENT" | "FAILED_PRECONDITION" | "OUT_OF_RANGE" => 400,
         "UNAUTHENTICATED" => 401,
         "PERMISSION_DENIED" => 403,
         "NOT_FOUND" => 404,
+        "ABORTED" | "ALREADY_EXISTS" => 409,
         "RESOURCE_EXHAUSTED" => 429,
+        "CANCELLED" => 499,
+        "UNIMPLEMENTED" => 501,
         "UNAVAILABLE" | "OVERLOADED" => 503,
         "DEADLINE_EXCEEDED" => 504,
         _ => 500,
     }
 }
 
-fn is_vertex_context_overflow(text: &str) -> bool {
+pub(crate) fn is_vertex_context_overflow(status: u16, text: &str) -> bool {
+    if status != 400 {
+        return false;
+    }
+
     let lower = text.to_ascii_lowercase();
     lower.contains("exceeds the maximum number of tokens")
         || lower.contains("input token count")

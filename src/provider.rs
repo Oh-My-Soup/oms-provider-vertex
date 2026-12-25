@@ -15,21 +15,21 @@ use oms_provider_support::{
     ProjectionOutline, ResponseBody, RetryPolicy, RetryableHttpOutcome, StreamHealConfig,
     ThinkingLoopConfig, TokioRetrySleeper, TurnAckTracker, classify_http_response,
     classify_turn_completion, estimate_plan_tokens, is_retryable_http_status,
-    is_retryable_sdk_error, run_pre_delta_turn,
+    is_retryable_sdk_error, parse_error_json, run_pre_delta_turn,
 };
 use oms_sdk::{CancelSignal, HttpCredentialBroker, Provider, SdkError};
 use tokio::sync::mpsc;
 
 use crate::{
     config::{
-        Clock, EpochProvider, LogicalCallIdAllocator, PROVIDER_ID, PROVIDER_MODULE_ID,
-        StaticEpochProvider, SystemClock, VertexGeminiConfig,
+        Clock, EpochProvider, EpochSnapshot, LogicalCallIdAllocator, PROVIDER_ID,
+        PROVIDER_MODULE_ID, StaticEpochProvider, SystemClock, VertexGeminiConfig,
     },
     encode::{
         ContributionResolver, EncodeOptions, EncodedVertexRequest, effective_model,
         encode_vertex_request_with_options,
     },
-    error::{ERROR_FORMAT, VertexError},
+    error::{ERROR_FORMAT, VertexError, is_vertex_context_overflow},
     parse::{
         ParseContext, StreamFinishError, VertexSseParser, VertexStreamHooks,
         parse_vertex_body_with_gate,
@@ -210,6 +210,15 @@ impl VertexGeminiProvider {
         encoded: &EncodedVertexRequest,
         options: &ModelRequestOptions,
     ) -> Result<HttpBrokerRequest, VertexError> {
+        self.build_http_request_with_epochs(encoded, options, self.epoch_provider.current_epochs())
+    }
+
+    fn build_http_request_with_epochs(
+        &self,
+        encoded: &EncodedVertexRequest,
+        options: &ModelRequestOptions,
+        epochs: EpochSnapshot,
+    ) -> Result<HttpBrokerRequest, VertexError> {
         options.validate()?;
 
         let mut headers = BTreeMap::new();
@@ -243,8 +252,6 @@ impl VertexGeminiProvider {
                 tier_header.to_owned(),
             );
         }
-
-        let epochs = self.epoch_provider.current_epochs();
 
         Ok(HttpBrokerRequest {
             method: "POST".to_owned(),
@@ -329,6 +336,8 @@ impl VertexGeminiProvider {
         }
 
         let encoded = encode_vertex_request_with_options(&self.config, &plan, &encode_opts)?;
+        // A retry must not run under an authorization that is newer than the turn.
+        let epochs = self.epoch_provider.current_epochs();
         let retry_policy = self.config.retry_policy;
         let cancel = CancelSignal::never();
         let sleeper = TokioRetrySleeper;
@@ -354,7 +363,14 @@ impl VertexGeminiProvider {
             },
             |_| VertexError::StreamReceiverClosed,
             |_attempt, ack_tracker| {
-                self.execute_single_attempt(turn_id, &encoded, &options, &event_tx, ack_tracker)
+                self.execute_single_attempt(
+                    turn_id,
+                    &encoded,
+                    &options,
+                    epochs,
+                    &event_tx,
+                    ack_tracker,
+                )
             },
         )
         .await
@@ -365,6 +381,7 @@ impl VertexGeminiProvider {
         turn_id: TurnId,
         encoded: &EncodedVertexRequest,
         options: &ModelRequestOptions,
+        epochs: EpochSnapshot,
         event_tx: &mpsc::Sender<ProviderEvent>,
         ack_tracker: TurnAckTracker,
     ) -> PreDeltaAttemptOutcome<PendingTurnCommit, VertexError> {
@@ -372,7 +389,7 @@ impl VertexGeminiProvider {
             return PreDeltaAttemptOutcome::FatalError(VertexError::StreamReceiverClosed);
         }
 
-        let http_req = match self.build_http_request_with_options(encoded, options) {
+        let http_req = match self.build_http_request_with_epochs(encoded, options, epochs) {
             Ok(req) => req,
             Err(err) => return PreDeltaAttemptOutcome::FatalError(err),
         };
@@ -389,8 +406,11 @@ impl VertexGeminiProvider {
             let body = ResponseBody::new(response);
             let error_body = body.read_error_body().await;
             let (provider_code, body_excerpt) = ERROR_FORMAT.read_http_error(&error_body);
+            // `x-should-retry` can mark any status as retryable, but the same prompt is too long
+            // again.
+            let context_overflow = is_vertex_context_overflow(status, &body_excerpt);
             return match classification {
-                RetryableHttpOutcome::Retryable { retry_after, .. } => {
+                RetryableHttpOutcome::Retryable { retry_after, .. } if !context_overflow => {
                     let effective_retry_after =
                         retry_after.or_else(|| parse_google_retry_delay(&error_body));
                     let err = VertexError::HttpStatus {
@@ -406,7 +426,9 @@ impl VertexGeminiProvider {
                         retry_after: effective_retry_after,
                     }
                 }
-                RetryableHttpOutcome::NonRetryable { .. } | RetryableHttpOutcome::Success => {
+                RetryableHttpOutcome::Retryable { .. }
+                | RetryableHttpOutcome::NonRetryable { .. }
+                | RetryableHttpOutcome::Success => {
                     let err = VertexError::HttpStatus {
                         status,
                         provider_code,
@@ -566,8 +588,7 @@ pub(crate) fn is_retryable_vertex_error_code(code: Option<&str>) -> bool {
 }
 
 fn parse_google_retry_delay(body_bytes: &[u8]) -> Option<Duration> {
-    let parsed: serde_json::Value = serde_json::from_slice(body_bytes).ok()?;
-    parse_google_retry_delay_value(&parsed)
+    parse_google_retry_delay_value(&parse_error_json(body_bytes)?)
 }
 
 pub(crate) fn parse_google_retry_delay_value(parsed: &serde_json::Value) -> Option<Duration> {

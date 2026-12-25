@@ -557,6 +557,29 @@ fn test_1_regional_vs_global_endpoint_builder_and_r19_injection_rejection() {
         );
     }
 
+    // An invalid segment can contain a key, so the error does not repeat it.
+    let set_segment: [fn(&mut VertexGeminiConfig, String); 5] = [
+        |cfg, value| cfg.project_id = value,
+        |cfg, value| cfg.location = VertexLocation::Regional(value),
+        |cfg, value| cfg.publisher = value,
+        |cfg, value| cfg.model = value,
+        |cfg, value| cfg.api_version = value,
+    ];
+    for set in set_segment {
+        for value in [
+            "a?key=hidden",
+            "a key=hidden",
+            "a=hidden",
+            ".a-hidden",
+            "-hidden=",
+        ] {
+            let mut bad = cfg_global.clone();
+            set(&mut bad, value.to_owned());
+            let error = resolve_vertex_endpoint(&bad, None).unwrap_err().to_string();
+            assert!(!error.contains("hidden"), "{error}");
+        }
+    }
+
     // 8. Reject AllowListedOrigins redirect policy per B5.
     let bad_redir = cfg_global.with_redirect_policy(RedirectPolicy::AllowListedOrigins {
         origins: vec!["https://evil.example.com".to_owned()],
