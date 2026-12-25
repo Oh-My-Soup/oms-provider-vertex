@@ -107,7 +107,7 @@ pub use provider::VertexGeminiProvider;
 pub use replay::{
     InMemoryReplayPayloadStore, ReplayPayloadStore, VertexCallCorrelation,
     VertexCorrelationPayload, VertexSignedBlocksPayload, VertexSignedPartKind,
-    VertexSignedPartRecord, load_verified_payload, store_verified_payload,
+    VertexSignedPartRecord, VertexSignedSegment, load_verified_payload, store_verified_payload,
 };
 pub use thinking::{
     GEMINI_25_BUDGET_HIGH, GEMINI_25_BUDGET_LOW, GEMINI_25_BUDGET_MAX, GEMINI_25_BUDGET_MEDIUM,

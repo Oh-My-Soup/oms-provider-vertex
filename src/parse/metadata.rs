@@ -9,7 +9,7 @@ use oms_contracts::{
 use oms_provider_support::scrub_error_label;
 use serde_json::Value;
 
-use super::{ExplicitIdField, ParseContext, PartState};
+use super::{ExplicitIdField, ParseContext, PartState, join_pieces};
 use crate::{
     config::PROVIDER_MODULE_ID,
     error::{MalformedCorrelationKind, VertexError},
@@ -89,17 +89,22 @@ pub(super) fn collect_aborted_assistant_content(parts: Vec<PartState>) -> Vec<Co
     let mut assistant_content = Vec::new();
     for part in parts {
         match part {
-            PartState::Text { text, .. } if !text.is_empty() => {
-                assistant_content.push(ContentBlock::Text { text });
+            PartState::Text { pieces } => {
+                let text = join_pieces(&pieces);
+                if !text.is_empty() {
+                    assistant_content.push(ContentBlock::Text { text });
+                }
             }
-            PartState::Thought { text, .. } if !text.is_empty() => {
-                assistant_content.push(ContentBlock::Reasoning {
-                    text,
-                    signature: None,
-                });
+            PartState::Thought { pieces, .. } => {
+                let text = join_pieces(&pieces);
+                if !text.is_empty() {
+                    assistant_content.push(ContentBlock::Reasoning {
+                        text,
+                        signature: None,
+                    });
+                }
             }
-            PartState::Text { .. } | PartState::Thought { .. } | PartState::FunctionCall { .. } => {
-            }
+            PartState::FunctionCall { .. } => {}
         }
     }
     assistant_content

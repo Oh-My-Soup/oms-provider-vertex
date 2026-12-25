@@ -9,7 +9,10 @@ use oms_provider_support::{
     ThinkingLoopDetector, ThinkingLoopKind,
 };
 
-use super::{EventSink, StreamAccumulator, ThoughtOrigin, append_text_part, append_thought_part};
+use super::{
+    EventSink, StreamAccumulator, ThoughtOrigin, append_same_chunk_text_tail, append_text_part,
+    append_thought_part,
+};
 use crate::error::VertexError;
 
 /// Upper bound on queued `thoughtSignature` entries held while [`StreamMarkupHealer`] buffers
@@ -73,6 +76,10 @@ pub(super) struct PendingTextSignature {
     /// `true` only when this signature directly signed the current visible-text holdback buffer
     /// with no subsequent unsigned or differently signed buffered text appended after it.
     pub(super) attaches_to_flushed_tail: bool,
+    /// `true` when this signature arrived on an empty (`{"text": ""}`) chunk after visible-text
+    /// holdback had already started, so on flush it must replay after the flushed holdback tail
+    /// rather than before it or merged onto it.
+    pub(super) after_flushed_tail: bool,
 }
 
 /// Active per-stream state driving optional [`StreamMarkupHealer`] and [`ThinkingLoopDetector`].
@@ -178,6 +185,7 @@ impl StreamHookState {
     fn detach_pending_signatures_from_holdback(&mut self) {
         for pending in &mut self.pending_text_signatures {
             pending.attaches_to_flushed_tail = false;
+            pending.after_flushed_tail = false;
         }
         self.holdback_tail_signature = None;
     }
@@ -238,29 +246,14 @@ impl StreamHookState {
         allow_coalesce: bool,
     ) -> Option<PendingTextSignature> {
         let has_holdback = self.healer_has_holdback();
-        if allow_coalesce
-            && (has_holdback && self.holdback_tail_signature.as_deref() == Some(signature.as_str())
-                || self.pending_text_signatures.back().is_some_and(|pending| {
-                    pending.signature == signature
-                        && (!has_holdback || pending.attaches_to_flushed_tail)
-                }))
-        {
-            return None;
-        }
         let effective_allow_coalesce = allow_coalesce
             && !self.buffered_text_forbid_coalesce
             && (has_holdback || !self.is_healer_buffering());
-        if has_holdback {
-            self.holdback_tail_signature = None;
-        }
-        let attaches = has_holdback && allow_coalesce && !self.holdback_contains_signed_bytes;
-        if attaches {
-            self.holdback_contains_signed_bytes = true;
-        }
         self.push_pending_signature(PendingTextSignature {
             signature,
             allow_coalesce: effective_allow_coalesce,
-            attaches_to_flushed_tail: attaches,
+            attaches_to_flushed_tail: false,
+            after_flushed_tail: has_holdback,
         })
     }
 
@@ -293,6 +286,7 @@ impl StreamHookState {
             signature,
             allow_coalesce: effective_allow_coalesce,
             attaches_to_flushed_tail: attaches,
+            after_flushed_tail: false,
         })
     }
 
@@ -508,35 +502,61 @@ pub(super) async fn emit_healed_flush(
     tail: StreamHealChunk,
     sink: &mut EventSink<'_>,
 ) -> Result<(), VertexError> {
-    let mut pending_sigs = acc.hooks.drain_pending_text_signatures();
+    let pending_sigs = acc.hooks.drain_pending_text_signatures();
+    let (mut before_tail, after_tail): (Vec<_>, Vec<_>) = pending_sigs
+        .into_iter()
+        .partition(|pending| !pending.after_flushed_tail);
     let buffered_allow_coalesce = acc.hooks.take_buffered_text_allow_coalesce();
     let holdback_tail_sig = acc.hooks.take_holdback_tail_signature();
-    let (attached_sig, tail_allow_coalesce) = if tail.text_delta.is_empty() {
-        (None, buffered_allow_coalesce)
-    } else if pending_sigs
-        .last()
-        .is_some_and(|pending| pending.attaches_to_flushed_tail)
-    {
-        let attached = pending_sigs.pop();
-        let allow = buffered_allow_coalesce
-            && attached
-                .as_ref()
-                .is_none_or(|pending| pending.allow_coalesce);
-        (attached.map(|pending| pending.signature), allow)
-    } else if let Some(same_chunk_sig) = holdback_tail_sig {
-        (Some(same_chunk_sig), true)
-    } else {
-        (None, buffered_allow_coalesce)
-    };
-    emit_healed_chunk(
-        acc,
-        tail,
-        pending_sigs,
-        attached_sig,
-        tail_allow_coalesce,
-        sink,
-    )
-    .await
+    let mut emitted_same_chunk = false;
+    if !tail.text_delta.is_empty() && tail.thinking_delta.is_empty() && before_tail.is_empty() {
+        if let Some(ref same_chunk_sig) = holdback_tail_sig {
+            if append_same_chunk_text_tail(&mut acc.parts, &tail.text_delta, same_chunk_sig) {
+                sink.emit(ProviderEvent::TextDelta {
+                    delta: tail.text_delta.clone(),
+                })
+                .await?;
+                emitted_same_chunk = true;
+            }
+        }
+    }
+    if !emitted_same_chunk {
+        let (attached_sig, tail_allow_coalesce) = if tail.text_delta.is_empty() {
+            (None, buffered_allow_coalesce)
+        } else if before_tail
+            .last()
+            .is_some_and(|pending| pending.attaches_to_flushed_tail)
+        {
+            let attached = before_tail.pop();
+            let allow = buffered_allow_coalesce
+                && attached
+                    .as_ref()
+                    .is_none_or(|pending| pending.allow_coalesce);
+            (attached.map(|pending| pending.signature), allow)
+        } else if let Some(same_chunk_sig) = holdback_tail_sig {
+            (Some(same_chunk_sig), true)
+        } else {
+            (None, buffered_allow_coalesce)
+        };
+        emit_healed_chunk(
+            acc,
+            tail,
+            before_tail,
+            attached_sig,
+            tail_allow_coalesce,
+            sink,
+        )
+        .await?;
+    }
+    for trailing_sig in after_tail {
+        append_text_part(
+            &mut acc.parts,
+            "",
+            Some(trailing_sig.signature),
+            trailing_sig.allow_coalesce,
+        );
+    }
+    Ok(())
 }
 
 pub(super) async fn flush_healer_into_parts(

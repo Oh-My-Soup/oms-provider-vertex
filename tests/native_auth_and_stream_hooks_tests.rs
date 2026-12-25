@@ -38,13 +38,14 @@ use oms_provider_vertex::{
     VertexAuthHttpRequest, VertexAuthHttpResponse, VertexAuthSource, VertexAuthTransport,
     VertexBrokerRegistration, VertexCacheRetentionPlan, VertexCommandOutput, VertexCommandRunner,
     VertexEnv, VertexError, VertexGeminiConfig, VertexGeminiProvider, VertexLocation,
-    VertexServiceTier, VertexSignedBlocksPayload, VertexSignedPartKind, VertexSseParser,
-    VertexStreamHooks, VertexThinkingConfig, VertexThinkingLevel, clamp_vertex_effort,
-    default_adc_credentials_path, encode_vertex_request, encode_vertex_request_with_options,
-    gemini_25_thinking_budget_for_effort, load_verified_payload, map_vertex_service_tier_header,
-    parse_adc_credentials_json, parse_vertex_body_with_hooks, parse_vertex_chunks_with_hooks,
-    parse_vertex_stream_with_hooks, resolve_gemini_25_thinking_budget,
-    resolve_vertex_cache_retention, resolve_vertex_thinking_config, sign_service_account_jwt,
+    VertexServiceTier, VertexSignedBlocksPayload, VertexSignedPartKind, VertexSignedSegment,
+    VertexSseParser, VertexStreamHooks, VertexThinkingConfig, VertexThinkingLevel,
+    clamp_vertex_effort, default_adc_credentials_path, encode_vertex_request,
+    encode_vertex_request_with_options, gemini_25_thinking_budget_for_effort,
+    load_verified_payload, map_vertex_service_tier_header, parse_adc_credentials_json,
+    parse_vertex_body_with_hooks, parse_vertex_chunks_with_hooks, parse_vertex_stream_with_hooks,
+    resolve_gemini_25_thinking_budget, resolve_vertex_cache_retention,
+    resolve_vertex_thinking_config, sign_service_account_jwt,
 };
 use oms_sdk::{HttpCredentialBroker, Provider, SdkError};
 use oms_security_runtime::{
@@ -2439,10 +2440,7 @@ async fn stream_markup_healer_preserves_multiple_ordered_thought_signatures_and_
                 signature: None,
             },
             ContentBlock::Text {
-                text: "Visible lead".to_owned(),
-            },
-            ContentBlock::Text {
-                text: " unsigned tail".to_owned(),
+                text: "Visible lead unsigned tail".to_owned(),
             },
         ]
     );
@@ -2453,27 +2451,32 @@ async fn stream_markup_healer_preserves_multiple_ordered_thought_signatures_and_
             .expect("payload present");
     let signed_payload: VertexSignedBlocksPayload =
         serde_json::from_slice(&raw_signed).expect("decode signed payload");
-    let sigs_and_texts: Vec<(&str, Option<&str>, VertexSignedPartKind)> = signed_payload
-        .parts
-        .iter()
-        .map(|rec| {
-            (
-                rec.thought_signature.as_str(),
-                rec.text.as_deref(),
-                rec.kind,
-            )
-        })
-        .collect();
+    assert_eq!(signed_payload.parts.len(), 1);
+    assert_eq!(signed_payload.parts[0].kind, VertexSignedPartKind::Text);
+    assert_eq!(signed_payload.parts[0].thought_signature, "SIG_ONE");
     assert_eq!(
-        sigs_and_texts,
+        signed_payload.parts[0].text.as_deref(),
+        Some("Visible lead unsigned tail")
+    );
+    assert_eq!(
+        signed_payload.parts[0].segments,
         vec![
-            ("SIG_ONE", Some(""), VertexSignedPartKind::Text),
-            ("SIG_TWO", Some(""), VertexSignedPartKind::Text),
-            (
-                "SIG_THREE",
-                Some("Visible lead"),
-                VertexSignedPartKind::Text
-            ),
+            VertexSignedSegment {
+                text: String::new(),
+                thought_signature: Some("SIG_ONE".to_owned()),
+            },
+            VertexSignedSegment {
+                text: String::new(),
+                thought_signature: Some("SIG_TWO".to_owned()),
+            },
+            VertexSignedSegment {
+                text: "Visible lead".to_owned(),
+                thought_signature: Some("SIG_THREE".to_owned()),
+            },
+            VertexSignedSegment {
+                text: " unsigned tail".to_owned(),
+                thought_signature: None,
+            },
         ]
     );
 
@@ -2594,16 +2597,26 @@ async fn stream_markup_healer_preserves_multiple_ordered_thought_signatures_and_
     .expect("mid payload present");
     let mid_signed_payload: VertexSignedBlocksPayload =
         serde_json::from_slice(&raw_mid_signed).expect("decode mid signed payload");
-    let mid_sigs: Vec<(&str, Option<&str>)> = mid_signed_payload
-        .parts
-        .iter()
-        .map(|rec| (rec.thought_signature.as_str(), rec.text.as_deref()))
-        .collect();
+    assert_eq!(mid_signed_payload.parts.len(), 1);
     assert_eq!(
-        mid_sigs,
+        mid_signed_payload.parts[0].thought_signature,
+        "SIG_MID_EMPTY"
+    );
+    assert_eq!(
+        mid_signed_payload.parts[0].text.as_deref(),
+        Some("Clean answer")
+    );
+    assert_eq!(
+        mid_signed_payload.parts[0].segments,
         vec![
-            ("SIG_MID_EMPTY", Some("")),
-            ("SIG_FINAL", Some("Clean answer")),
+            VertexSignedSegment {
+                text: String::new(),
+                thought_signature: Some("SIG_MID_EMPTY".to_owned()),
+            },
+            VertexSignedSegment {
+                text: "Clean answer".to_owned(),
+                thought_signature: Some("SIG_FINAL".to_owned()),
+            },
         ]
     );
 }
@@ -2854,7 +2867,7 @@ async fn oauth_error_excerpts_scrub_raw_form_urlencoded_and_redactor_secrets_bef
 }
 
 #[tokio::test]
-async fn stream_markup_healer_keeps_earlier_thinking_signature_separate_from_unsigned_visible_text_and_coalesces_trailing_signature()
+async fn stream_markup_healer_keeps_earlier_thinking_signature_separate_from_unsigned_visible_text_and_replays_trailing_signature_verbatim()
  {
     let config = VertexGeminiConfig::new(
         "gcp-sig-sep",
@@ -2929,21 +2942,23 @@ async fn stream_markup_healer_keeps_earlier_thinking_signature_separate_from_uns
     .expect("payload present");
     let signed_u: VertexSignedBlocksPayload =
         serde_json::from_slice(&raw_signed_u).expect("decode signed payload");
-    let records_u: Vec<(usize, &str, Option<&str>, VertexSignedPartKind)> = signed_u
-        .parts
-        .iter()
-        .map(|rec| {
-            (
-                rec.part_index,
-                rec.thought_signature.as_str(),
-                rec.text.as_deref(),
-                rec.kind,
-            )
-        })
-        .collect();
+    assert_eq!(signed_u.parts.len(), 1);
+    assert_eq!(signed_u.parts[0].part_index, 0);
+    assert_eq!(signed_u.parts[0].thought_signature, "SIG_THINK");
+    assert_eq!(signed_u.parts[0].kind, VertexSignedPartKind::Text);
+    assert_eq!(signed_u.parts[0].text.as_deref(), Some("Visible answer"));
     assert_eq!(
-        records_u,
-        vec![(0, "SIG_THINK", Some(""), VertexSignedPartKind::Text)]
+        signed_u.parts[0].segments,
+        vec![
+            VertexSignedSegment {
+                text: String::new(),
+                thought_signature: Some("SIG_THINK".to_owned()),
+            },
+            VertexSignedSegment {
+                text: "Visible answer".to_owned(),
+                thought_signature: None,
+            },
+        ]
     );
 
     let mut replay_plan_u = user_plan("gemini-2.5-pro", "follow up");
@@ -2983,7 +2998,8 @@ async fn stream_markup_healer_keeps_earlier_thinking_signature_separate_from_uns
     );
 
     // Case B: Signed thinking chunk -> unsigned visible chunk -> trailing empty signed chunk
-    // (`SIG_NEXT`) must keep `SIG_THINK` separate AND coalesce `SIG_NEXT` onto `"Visible answer"`.
+    // (`SIG_NEXT`) keeps a single visible `Text` block while replaying all three wire segments
+    // verbatim without merging `SIG_NEXT` onto `"Visible answer"`.
     let frames_trailing = [
         json!({
             "responseId": "vtx_sig_sep_trailing",
@@ -3033,28 +3049,26 @@ async fn stream_markup_healer_keeps_earlier_thinking_signature_separate_from_uns
     .expect("trailing payload present");
     let signed_t: VertexSignedBlocksPayload =
         serde_json::from_slice(&raw_signed_t).expect("decode trailing signed payload");
-    let records_t: Vec<(usize, &str, Option<&str>, VertexSignedPartKind)> = signed_t
-        .parts
-        .iter()
-        .map(|rec| {
-            (
-                rec.part_index,
-                rec.thought_signature.as_str(),
-                rec.text.as_deref(),
-                rec.kind,
-            )
-        })
-        .collect();
+    assert_eq!(signed_t.parts.len(), 1);
+    assert_eq!(signed_t.parts[0].part_index, 0);
+    assert_eq!(signed_t.parts[0].thought_signature, "SIG_THINK");
+    assert_eq!(signed_t.parts[0].kind, VertexSignedPartKind::Text);
+    assert_eq!(signed_t.parts[0].text.as_deref(), Some("Visible answer"));
     assert_eq!(
-        records_t,
+        signed_t.parts[0].segments,
         vec![
-            (0, "SIG_THINK", Some(""), VertexSignedPartKind::Text),
-            (
-                1,
-                "SIG_NEXT",
-                Some("Visible answer"),
-                VertexSignedPartKind::Text
-            ),
+            VertexSignedSegment {
+                text: String::new(),
+                thought_signature: Some("SIG_THINK".to_owned()),
+            },
+            VertexSignedSegment {
+                text: "Visible answer".to_owned(),
+                thought_signature: None,
+            },
+            VertexSignedSegment {
+                text: String::new(),
+                thought_signature: Some("SIG_NEXT".to_owned()),
+            },
         ]
     );
 
@@ -3090,7 +3104,8 @@ async fn stream_markup_healer_keeps_earlier_thinking_signature_separate_from_uns
         encoded_t.body["contents"][1]["parts"],
         json!([
             { "text": "", "thoughtSignature": "SIG_THINK" },
-            { "text": "Visible answer", "thoughtSignature": "SIG_NEXT" }
+            { "text": "Visible answer" },
+            { "text": "", "thoughtSignature": "SIG_NEXT" }
         ])
     );
 
@@ -3138,6 +3153,85 @@ async fn stream_markup_healer_keeps_earlier_thinking_signature_separate_from_uns
     assert_eq!(signed_e.parts.len(), 1);
     assert_eq!(signed_e.parts[0].thought_signature, "SIG_EOF");
     assert_eq!(signed_e.parts[0].text.as_deref(), Some("<thi"));
+
+    // Case D: Unsigned visible text with held-back partial prefix (`Visible <thi`) followed by a
+    // trailing empty signed carrier (`SIG_HOLD_TRAIL`) keeps the holdback unsigned and replays the
+    // empty signed carrier after it verbatim.
+    let frames_hold_trail = [
+        json!({
+            "responseId": "vtx_sig_hold_trail",
+            "candidates": [{
+                "content": { "role": "model", "parts": [{ "text": "Visible <thi" }] }
+            }]
+        }),
+        json!({
+            "responseId": "vtx_sig_hold_trail",
+            "candidates": [{
+                "content": { "role": "model", "parts": [{ "text": "", "thoughtSignature": "SIG_HOLD_TRAIL" }] },
+                "finishReason": "STOP"
+            }]
+        }),
+    ];
+    let sse_hold_trail: Vec<Vec<u8>> = frames_hold_trail
+        .iter()
+        .map(|frame| format!("data: {frame}\n\n").into_bytes())
+        .collect();
+    let store_hold_trail = InMemoryReplayPayloadStore::new();
+    let (tx_ht, rx_ht) = mpsc::channel(32);
+    let res_hold_trail = parse_vertex_chunks_with_hooks(
+        sse_hold_trail,
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        Some(&store_hold_trail),
+        hooks,
+        &tx_ht,
+    )
+    .await
+    .expect("holdback followed by trailing empty signature succeeds");
+    drop(tx_ht);
+    let _ = drain_events(rx_ht).await;
+
+    assert_eq!(
+        res_hold_trail.assistant_content,
+        vec![ContentBlock::Text {
+            text: "Visible <thi".to_owned(),
+        }]
+    );
+    let mut holdback_replay_plan = user_plan("gemini-2.5-pro", "follow up");
+    holdback_replay_plan.messages.push(CanonicalMessage {
+        entry_id: 2,
+        parent_entry_id: Some(1),
+        turn_id: TurnId::new(1),
+        role: MessageRole::Assistant,
+        content: res_hold_trail.assistant_content.clone(),
+        created_at_unix_ms: 1_700_800_000_100,
+        injection_receipts: Vec::new(),
+    });
+    holdback_replay_plan.messages.push(CanonicalMessage {
+        entry_id: 3,
+        parent_entry_id: Some(2),
+        turn_id: TurnId::new(2),
+        role: MessageRole::User,
+        content: vec![ContentBlock::Text {
+            text: "continue".to_owned(),
+        }],
+        created_at_unix_ms: 1_700_800_000_200,
+        injection_receipts: Vec::new(),
+    });
+    holdback_replay_plan.replay_attachments = res_hold_trail.replay_attachments.clone();
+    let holdback_encoded = encode_vertex_request_with_options(
+        &config,
+        &holdback_replay_plan,
+        &EncodeOptions::new().with_replay_store(&store_hold_trail),
+    )
+    .expect("encode holdback trailing replay");
+    assert_eq!(
+        holdback_encoded.body["contents"][1]["parts"],
+        json!([
+            { "text": "Visible <thi" },
+            { "text": "", "thoughtSignature": "SIG_HOLD_TRAIL" }
+        ])
+    );
 }
 
 #[tokio::test]
@@ -3311,7 +3405,20 @@ async fn stream_markup_healer_does_not_attach_earlier_thinking_signature_onto_su
     );
     assert_eq!(signed_eof.parts.len(), 1);
     assert_eq!(signed_eof.parts[0].thought_signature, "SIG_THINK");
-    assert_eq!(signed_eof.parts[0].text.as_deref(), Some(""));
+    assert_eq!(signed_eof.parts[0].text.as_deref(), Some("<thi"));
+    assert_eq!(
+        signed_eof.parts[0].segments,
+        vec![
+            VertexSignedSegment {
+                text: String::new(),
+                thought_signature: Some("SIG_THINK".to_owned()),
+            },
+            VertexSignedSegment {
+                text: "<thi".to_owned(),
+                thought_signature: None,
+            },
+        ]
+    );
     assert_eq!(
         replayed_eof,
         json!([
@@ -3346,7 +3453,20 @@ async fn stream_markup_healer_does_not_attach_earlier_thinking_signature_onto_su
     .await;
     assert_eq!(signed_fc.parts.len(), 1);
     assert_eq!(signed_fc.parts[0].thought_signature, "SIG_THINK_FC");
-    assert_eq!(signed_fc.parts[0].text.as_deref(), Some(""));
+    assert_eq!(signed_fc.parts[0].text.as_deref(), Some("<"));
+    assert_eq!(
+        signed_fc.parts[0].segments,
+        vec![
+            VertexSignedSegment {
+                text: String::new(),
+                thought_signature: Some("SIG_THINK_FC".to_owned()),
+            },
+            VertexSignedSegment {
+                text: "<".to_owned(),
+                thought_signature: None,
+            },
+        ]
+    );
     assert_eq!(
         replayed_fc,
         json!([
@@ -3382,7 +3502,20 @@ async fn stream_markup_healer_does_not_attach_earlier_thinking_signature_onto_su
     .await;
     assert_eq!(signed_th.parts.len(), 2);
     assert_eq!(signed_th.parts[0].thought_signature, "SIG_THINK_TH");
-    assert_eq!(signed_th.parts[0].text.as_deref(), Some(""));
+    assert_eq!(signed_th.parts[0].text.as_deref(), Some("<thi"));
+    assert_eq!(
+        signed_th.parts[0].segments,
+        vec![
+            VertexSignedSegment {
+                text: String::new(),
+                thought_signature: Some("SIG_THINK_TH".to_owned()),
+            },
+            VertexSignedSegment {
+                text: "<thi".to_owned(),
+                thought_signature: None,
+            },
+        ]
+    );
     assert_eq!(signed_th.parts[1].thought_signature, "SIG_NATIVE");
     assert_eq!(signed_th.parts[1].kind, VertexSignedPartKind::Thought);
     assert_eq!(
@@ -3414,7 +3547,20 @@ async fn stream_markup_healer_does_not_attach_earlier_thinking_signature_onto_su
     .await;
     assert_eq!(signed_multi.parts.len(), 1);
     assert_eq!(signed_multi.parts[0].thought_signature, "SIG_OPEN");
-    assert_eq!(signed_multi.parts[0].text.as_deref(), Some(""));
+    assert_eq!(signed_multi.parts[0].text.as_deref(), Some("<thi"));
+    assert_eq!(
+        signed_multi.parts[0].segments,
+        vec![
+            VertexSignedSegment {
+                text: String::new(),
+                thought_signature: Some("SIG_OPEN".to_owned()),
+            },
+            VertexSignedSegment {
+                text: "<thi".to_owned(),
+                thought_signature: None,
+            },
+        ]
+    );
     assert_eq!(
         replayed_multi,
         json!([
@@ -3524,7 +3670,20 @@ async fn stream_markup_healer_does_not_attach_earlier_buffered_signature_onto_un
     .await;
     assert_eq!(signed_eof.parts.len(), 1);
     assert_eq!(signed_eof.parts[0].thought_signature, "SIG_1");
-    assert_eq!(signed_eof.parts[0].text.as_deref(), Some(""));
+    assert_eq!(signed_eof.parts[0].text.as_deref(), Some("<thin"));
+    assert_eq!(
+        signed_eof.parts[0].segments,
+        vec![
+            VertexSignedSegment {
+                text: String::new(),
+                thought_signature: Some("SIG_1".to_owned()),
+            },
+            VertexSignedSegment {
+                text: "<thin".to_owned(),
+                thought_signature: None,
+            },
+        ]
+    );
     assert_eq!(
         replayed_eof,
         json!([
@@ -3558,7 +3717,20 @@ async fn stream_markup_healer_does_not_attach_earlier_buffered_signature_onto_un
     .await;
     assert_eq!(signed_fc.parts.len(), 1);
     assert_eq!(signed_fc.parts[0].thought_signature, "SIG_1_FC");
-    assert_eq!(signed_fc.parts[0].text.as_deref(), Some(""));
+    assert_eq!(signed_fc.parts[0].text.as_deref(), Some("<thin"));
+    assert_eq!(
+        signed_fc.parts[0].segments,
+        vec![
+            VertexSignedSegment {
+                text: String::new(),
+                thought_signature: Some("SIG_1_FC".to_owned()),
+            },
+            VertexSignedSegment {
+                text: "<thin".to_owned(),
+                thought_signature: None,
+            },
+        ]
+    );
     assert_eq!(
         replayed_fc,
         json!([
@@ -3668,13 +3840,52 @@ async fn stream_markup_healer_does_not_attach_earlier_buffered_signature_onto_un
     );
     assert_eq!(
         signed_split_unsigned.parts[0].text.as_deref(),
-        Some("Partial ")
+        Some("Partial <thin")
+    );
+    assert_eq!(
+        signed_split_unsigned.parts[0].segments,
+        vec![
+            VertexSignedSegment {
+                text: "Partial ".to_owned(),
+                thought_signature: Some("SIG_WHOLE".to_owned()),
+            },
+            VertexSignedSegment {
+                text: "<thin".to_owned(),
+                thought_signature: None,
+            },
+        ]
     );
     assert_eq!(
         replayed_split_unsigned,
         json!([
             { "text": "Partial ", "thoughtSignature": "SIG_WHOLE" },
             { "text": "<thin" }
+        ])
+    );
+
+    // Signed holdback chunk followed by a trailing empty signed chunk replays the completed first
+    // chunk and the separate trailing carrier verbatim.
+    let (_signed_whole_trail, replayed_whole_trail) = parse_and_replay(vec![
+        json!({
+            "responseId": "vtx_buf_whole_then_trail_sig",
+            "candidates": [{
+                "content": { "role": "model", "parts": [{ "text": "Partial <thi", "thoughtSignature": "SIG_WHOLE" }] }
+            }]
+        }),
+        json!({
+            "responseId": "vtx_buf_whole_then_trail_sig",
+            "candidates": [{
+                "content": { "role": "model", "parts": [{ "text": "", "thoughtSignature": "SIG_TRAIL" }] },
+                "finishReason": "STOP"
+            }]
+        }),
+    ])
+    .await;
+    assert_eq!(
+        replayed_whole_trail,
+        json!([
+            { "text": "Partial <thi", "thoughtSignature": "SIG_WHOLE" },
+            { "text": "", "thoughtSignature": "SIG_TRAIL" }
         ])
     );
 }
@@ -4407,7 +4618,7 @@ async fn stream_markup_healer_isolates_empty_buffer_dsml_and_harmony_signatures_
 
     // Case 3: Unsigned `"Hello"` followed by `<|start|>` (`SIG_1`, empty-buffer
     // `HarmonyAfterStart`) + `assistant<|channel|>final<|message|>Answer` (`SIG_1`) keeps
-    // `"Hello"` unsigned and binds `SIG_1` cleanly onto `"Answer"` without duplicating `SIG_1`.
+    // `"Hello"` unsigned and replays each signed wire chunk verbatim without bleeding onto `"Hello"`.
     let replayed_harmony_same = parse_and_replay(vec![
         json!({
             "responseId": "vtx_harmony_start_same",
@@ -4430,6 +4641,7 @@ async fn stream_markup_healer_isolates_empty_buffer_dsml_and_harmony_signatures_
         replayed_harmony_same,
         json!([
             { "text": "Hello" },
+            { "text": "", "thoughtSignature": "SIG_1" },
             { "text": "Answer", "thoughtSignature": "SIG_1" }
         ])
     );
