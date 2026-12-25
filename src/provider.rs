@@ -301,7 +301,7 @@ impl VertexGeminiProvider {
             .await
     }
 
-    /// Execute a streaming provider turn with Wave 0 [`ModelRequestOptions`] and bounded
+    /// Execute a streaming provider turn with [`ModelRequestOptions`] and bounded
     /// pre-delta transient HTTP & empty-completion retries, returning [`VertexError`].
     pub async fn stream_turn_typed_with_options(
         &self,

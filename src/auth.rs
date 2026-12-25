@@ -1,4 +1,4 @@
-//! Zero-SDK native Google Cloud authentication chain for Vertex AI (`R19`, `B5`, Wave 2A `P1-04`).
+//! Zero-SDK native Google Cloud authentication chain for Vertex AI (`R19`, `B5`).
 //!
 //! Resolves GCP `OAuth2` bearer tokens across a 5-tier precedence chain without pulling in any
 //! third-party Google Cloud SDK, and registers obtained bearer tokens strictly via

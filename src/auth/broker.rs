@@ -1,5 +1,5 @@
 //! Redacted, zeroize-on-drop [`VertexAccessToken`], [`ScopedHttpCredentialBroker`] registration,
-//! and dynamic [`VertexAuthBroker`] (RFC-0001 R19, B5; Wave 2A `P1-04`).
+//! and dynamic [`VertexAuthBroker`] (`RFC-0001` `R19`, `B5`).
 
 use std::{fmt, path::PathBuf, sync::Arc};
 

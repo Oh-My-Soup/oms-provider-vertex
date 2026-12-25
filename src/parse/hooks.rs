@@ -1,13 +1,15 @@
 //! Optional streaming hooks integrating [`StreamMarkupHealer`] and [`ThinkingLoopDetector`]
-//! from `oms-provider-support` into Vertex AI response parsing (Wave 2A `P1-04`).
+//! from `oms-provider-support` into Vertex AI response parsing.
 
 use std::collections::VecDeque;
 
+use oms_contracts::ProviderEvent;
 use oms_provider_support::{
     StreamHealChunk, StreamHealConfig, StreamMarkupHealer, ThinkingLoopConfig,
     ThinkingLoopDetector, ThinkingLoopKind,
 };
 
+use super::{EventSink, StreamAccumulator, append_text_part, append_thought_part};
 use crate::error::VertexError;
 
 /// Upper bound on queued `thoughtSignature` entries held while [`StreamMarkupHealer`] buffers
@@ -17,8 +19,9 @@ const MAX_PENDING_TEXT_SIGNATURES: usize = 1_024;
 /// Optional streaming defense hooks attached to [`crate::VertexGeminiProvider`] or
 /// [`crate::VertexSseParser`].
 ///
-/// Both hooks default to `None` to preserve 100% Wave 1 backwards compatibility; callers opt in
-/// with [`Self::with_stream_heal`], [`Self::with_thinking_loop`], or [`Self::with_defaults`].
+/// Both hooks default to `None` to preserve backwards-compatible raw passthrough by default;
+/// callers opt in with [`Self::with_stream_heal`], [`Self::with_thinking_loop`], or
+/// [`Self::with_defaults`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct VertexStreamHooks {
     /// Optional [`StreamHealConfig`] healing leaked reasoning tags (`<think>`, `<thinking>`,
@@ -31,7 +34,7 @@ pub struct VertexStreamHooks {
 }
 
 impl VertexStreamHooks {
-    /// Construct empty hooks (both disabled — Wave 1 default).
+    /// Construct empty hooks (both disabled by default).
     pub const fn new() -> Self {
         Self {
             stream_heal: None,
@@ -61,12 +64,31 @@ impl VertexStreamHooks {
     }
 }
 
+/// A `thoughtSignature` queued while [`StreamMarkupHealer`] buffers partial lookahead bytes or an
+/// open leaked-thinking section.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PendingTextSignature {
+    pub(super) signature: String,
+    pub(super) allow_coalesce: bool,
+    /// `true` only when this signature directly signed the current visible-text holdback buffer
+    /// with no subsequent unsigned or differently signed buffered text appended after it.
+    pub(super) attaches_to_flushed_tail: bool,
+}
+
 /// Active per-stream state driving optional [`StreamMarkupHealer`] and [`ThinkingLoopDetector`].
 #[derive(Debug, Default)]
 pub(super) struct StreamHookState {
     healer: Option<StreamMarkupHealer>,
     loop_detector: Option<ThinkingLoopDetector>,
-    pending_text_signatures: VecDeque<String>,
+    pending_text_signatures: VecDeque<PendingTextSignature>,
+    /// `true` when the currently buffered/thinking span started on a `part_idx > 0` part so its
+    /// eventually emitted text or signature must not coalesce backwards onto `part_0`.
+    buffered_text_forbid_coalesce: bool,
+    /// `true` once a signed chunk has contributed to the current visible-text holdback buffer.
+    holdback_contains_signed_bytes: bool,
+    /// Signature already emitted on the visible prefix of the current chunk when that same signed
+    /// chunk also left trailing lookahead bytes held back in [`StreamMarkupHealer`].
+    holdback_tail_signature: Option<String>,
 }
 
 impl StreamHookState {
@@ -75,6 +97,9 @@ impl StreamHookState {
             healer: hooks.stream_heal.map(StreamMarkupHealer::with_config),
             loop_detector: hooks.thinking_loop.map(ThinkingLoopDetector::new),
             pending_text_signatures: VecDeque::new(),
+            buffered_text_forbid_coalesce: false,
+            holdback_contains_signed_bytes: false,
+            holdback_tail_signature: None,
         }
     }
 
@@ -88,6 +113,14 @@ impl StreamHookState {
         self.healer
             .as_ref()
             .is_some_and(|healer| healer.buffered_len() > 0 || healer.in_thinking())
+    }
+
+    /// Returns `true` while [`StreamMarkupHealer`] holds lookahead bytes outside an open thinking
+    /// section (bytes that could flush as visible `text_delta`).
+    pub(super) fn healer_has_holdback(&self) -> bool {
+        self.healer
+            .as_ref()
+            .is_some_and(|healer| healer.buffered_len() > 0 && !healer.in_thinking())
     }
 
     /// Returns `true` when one or more `thoughtSignature` values are queued awaiting visible text
@@ -128,30 +161,153 @@ impl StreamHookState {
         Ok(Some(chunk))
     }
 
-    /// Enqueue a `thoughtSignature` received while [`StreamMarkupHealer`] buffered its text in
-    /// FIFO order, returning an evicted oldest signature only if the bounded queue is at capacity.
-    pub(super) fn stash_text_signature(&mut self, signature: String) -> Option<String> {
+    fn push_pending_signature(
+        &mut self,
+        pending: PendingTextSignature,
+    ) -> Option<PendingTextSignature> {
         let evicted = if self.pending_text_signatures.len() >= MAX_PENDING_TEXT_SIGNATURES {
             self.pending_text_signatures.pop_front()
         } else {
             None
         };
-        self.pending_text_signatures.push_back(signature);
+        self.pending_text_signatures.push_back(pending);
         evicted
     }
 
+    /// Detach all queued signatures from the visible-text holdback buffer so none can attach to a
+    /// subsequent unsigned or mixed flushed tail.
+    fn detach_pending_signatures_from_holdback(&mut self) {
+        for pending in &mut self.pending_text_signatures {
+            pending.attaches_to_flushed_tail = false;
+        }
+        self.holdback_tail_signature = None;
+    }
+
+    /// Begin a new visible-text holdback span.
+    fn begin_holdback(&mut self, allow_coalesce: bool) {
+        self.holdback_contains_signed_bytes = false;
+        self.holdback_tail_signature = None;
+        if !allow_coalesce {
+            self.buffered_text_forbid_coalesce = true;
+        }
+    }
+
+    /// Mark that the active buffered/thinking span originated from a `part_idx > 0` part.
+    const fn forbid_buffered_coalesce(&mut self) {
+        self.buffered_text_forbid_coalesce = true;
+    }
+
+    /// Clear visible-text holdback attachment after transitioning into an open thinking section.
+    fn clear_holdback_attachment(&mut self) {
+        self.detach_pending_signatures_from_holdback();
+        self.holdback_contains_signed_bytes = false;
+    }
+
+    /// Consume whether the buffered span allows coalescing backwards onto the previous text part.
+    const fn take_buffered_text_allow_coalesce(&mut self) -> bool {
+        let allow = !self.buffered_text_forbid_coalesce;
+        self.buffered_text_forbid_coalesce = false;
+        allow
+    }
+
+    fn take_holdback_tail_signature(&mut self) -> Option<String> {
+        self.holdback_tail_signature.take()
+    }
+
+    fn reset_holdback_tracking(&mut self) {
+        self.holdback_contains_signed_bytes = false;
+        self.buffered_text_forbid_coalesce = false;
+        self.holdback_tail_signature = None;
+    }
+
+    fn update_holdback_after_visible_emit(&mut self, attached_sig: Option<&str>) {
+        let has_holdback = self.healer_has_holdback();
+        self.holdback_contains_signed_bytes = has_holdback && attached_sig.is_some();
+        self.holdback_tail_signature = if has_holdback {
+            attached_sig.map(ToOwned::to_owned)
+        } else {
+            None
+        };
+        self.buffered_text_forbid_coalesce = false;
+    }
+
+    /// Enqueue a `thoughtSignature` from an empty (`{"text": ""}`) chunk received while the healer
+    /// is buffering or already holds queued signatures.
+    fn stash_empty_text_signature(
+        &mut self,
+        signature: String,
+        allow_coalesce: bool,
+    ) -> Option<PendingTextSignature> {
+        let effective_allow_coalesce = allow_coalesce && !self.buffered_text_forbid_coalesce;
+        let has_holdback = self.healer_has_holdback();
+        if has_holdback
+            && allow_coalesce
+            && (self.holdback_tail_signature.as_deref() == Some(signature.as_str())
+                || self.pending_text_signatures.back().is_some_and(|pending| {
+                    pending.attaches_to_flushed_tail && pending.signature == signature
+                }))
+        {
+            return None;
+        }
+        if has_holdback {
+            self.holdback_tail_signature = None;
+        }
+        let attaches = has_holdback && allow_coalesce && !self.holdback_contains_signed_bytes;
+        if attaches {
+            self.holdback_contains_signed_bytes = true;
+        }
+        self.push_pending_signature(PendingTextSignature {
+            signature,
+            allow_coalesce: effective_allow_coalesce,
+            attaches_to_flushed_tail: attaches,
+        })
+    }
+
+    /// Enqueue a `thoughtSignature` from a non-empty chunk that produced no visible text yet while
+    /// the healer remains buffered or inside an open thinking section.
+    fn stash_buffered_text_signature(
+        &mut self,
+        signature: String,
+        allow_coalesce: bool,
+        has_holdback: bool,
+    ) -> Option<PendingTextSignature> {
+        let effective_allow_coalesce = allow_coalesce && !self.buffered_text_forbid_coalesce;
+        if has_holdback
+            && allow_coalesce
+            && (self.holdback_tail_signature.as_deref() == Some(signature.as_str())
+                || self.pending_text_signatures.back().is_some_and(|pending| {
+                    pending.attaches_to_flushed_tail && pending.signature == signature
+                }))
+        {
+            return None;
+        }
+        if has_holdback {
+            self.detach_pending_signatures_from_holdback();
+        }
+        let attaches = has_holdback && !self.holdback_contains_signed_bytes;
+        if has_holdback {
+            self.holdback_contains_signed_bytes = true;
+        }
+        self.push_pending_signature(PendingTextSignature {
+            signature,
+            allow_coalesce: effective_allow_coalesce,
+            attaches_to_flushed_tail: attaches,
+        })
+    }
+
     /// Drain all stashed `thoughtSignature` values in chronological FIFO order.
-    pub(super) fn drain_pending_text_signatures(&mut self) -> Vec<String> {
+    pub(super) fn drain_pending_text_signatures(&mut self) -> Vec<PendingTextSignature> {
         self.pending_text_signatures.drain(..).collect()
     }
 
     /// Flush buffered text in [`StreamMarkupHealer`] (e.g. before a `thought`, `functionCall`, or
-    /// trailing signature-only part), checking any flushed thinking delta for loops.
+    /// non-coalescing part boundary), checking any flushed thinking delta for loops.
     pub(super) fn flush_healer(&mut self) -> Result<Option<StreamHealChunk>, VertexError> {
         let Some(ref mut healer) = self.healer else {
             return Ok(None);
         };
         let tail = healer.flush();
+        self.holdback_contains_signed_bytes = false;
         if !tail.thinking_delta.is_empty() {
             self.inspect_thinking(&tail.thinking_delta)?;
         }
@@ -171,4 +327,206 @@ impl StreamHookState {
         }
         Ok(tail)
     }
+}
+
+/// Ingest a Vertex `text` part through [`StreamMarkupHealer`] while preserving exact part
+/// boundaries (`allow_coalesce`) and never attaching earlier thinking/buffered signatures onto
+/// subsequent unsigned buffered text.
+pub(super) async fn ingest_healed_text_part(
+    acc: &mut StreamAccumulator,
+    piece: &str,
+    thought_sig: Option<String>,
+    allow_coalesce: bool,
+    sink: &mut EventSink<'_>,
+) -> Result<(), VertexError> {
+    if !allow_coalesce {
+        flush_healer_into_parts(acc, sink).await?;
+    }
+
+    if piece.is_empty() {
+        if let Some(sig) = thought_sig {
+            if acc.hooks.has_pending_text_signatures() || acc.hooks.is_healer_buffering() {
+                if let Some(evicted) = acc.hooks.stash_empty_text_signature(sig, allow_coalesce) {
+                    append_text_part(
+                        &mut acc.parts,
+                        "",
+                        Some(evicted.signature),
+                        evicted.allow_coalesce,
+                    );
+                }
+            } else {
+                append_text_part(&mut acc.parts, "", Some(sig), allow_coalesce);
+            }
+        }
+        return Ok(());
+    }
+
+    let previously_held_back = acc.hooks.healer_has_holdback();
+    let Some(healed) = acc.hooks.push_text(piece)? else {
+        return Ok(());
+    };
+
+    if healed.text_delta.is_empty() {
+        if !healed.thinking_delta.is_empty() {
+            sink.emit(ProviderEvent::ReasoningDelta {
+                delta: healed.thinking_delta.clone(),
+            })
+            .await?;
+            append_thought_part(&mut acc.parts, &healed.thinking_delta, None, true);
+        }
+
+        if !acc.hooks.is_healer_buffering() {
+            let effective_allow_coalesce =
+                allow_coalesce && acc.hooks.take_buffered_text_allow_coalesce();
+            acc.hooks.reset_holdback_tracking();
+            let pending_sigs = acc.hooks.drain_pending_text_signatures();
+            let drained_any_pending = !pending_sigs.is_empty();
+            for pending in pending_sigs {
+                append_text_part(
+                    &mut acc.parts,
+                    "",
+                    Some(pending.signature),
+                    pending.allow_coalesce,
+                );
+            }
+            if let Some(sig) = thought_sig {
+                let sig_allow_coalesce = if drained_any_pending {
+                    allow_coalesce
+                } else {
+                    effective_allow_coalesce
+                };
+                append_text_part(&mut acc.parts, "", Some(sig), sig_allow_coalesce);
+            }
+            return Ok(());
+        }
+
+        if !allow_coalesce {
+            acc.hooks.forbid_buffered_coalesce();
+        }
+        let currently_holding_back = acc.hooks.healer_has_holdback();
+        if !currently_holding_back {
+            acc.hooks.clear_holdback_attachment();
+        } else if !previously_held_back {
+            acc.hooks.begin_holdback(allow_coalesce);
+        }
+
+        if let Some(sig) = thought_sig {
+            if let Some(evicted) =
+                acc.hooks
+                    .stash_buffered_text_signature(sig, allow_coalesce, currently_holding_back)
+            {
+                append_text_part(
+                    &mut acc.parts,
+                    "",
+                    Some(evicted.signature),
+                    evicted.allow_coalesce,
+                );
+            }
+        } else if currently_holding_back {
+            acc.hooks.detach_pending_signatures_from_holdback();
+        }
+        return Ok(());
+    }
+
+    let earlier_pending_sigs = acc.hooks.drain_pending_text_signatures();
+    let effective_allow_coalesce = allow_coalesce && acc.hooks.take_buffered_text_allow_coalesce();
+    acc.hooks
+        .update_holdback_after_visible_emit(thought_sig.as_deref());
+    emit_healed_chunk(
+        acc,
+        healed,
+        earlier_pending_sigs,
+        thought_sig,
+        effective_allow_coalesce,
+        sink,
+    )
+    .await
+}
+
+pub(super) async fn emit_healed_chunk(
+    acc: &mut StreamAccumulator,
+    healed: StreamHealChunk,
+    earlier_pending_sigs: Vec<PendingTextSignature>,
+    attached_sig: Option<String>,
+    allow_coalesce: bool,
+    sink: &mut EventSink<'_>,
+) -> Result<(), VertexError> {
+    if !healed.thinking_delta.is_empty() {
+        sink.emit(ProviderEvent::ReasoningDelta {
+            delta: healed.thinking_delta.clone(),
+        })
+        .await?;
+        append_thought_part(&mut acc.parts, &healed.thinking_delta, None, true);
+    }
+    for earlier_sig in earlier_pending_sigs {
+        append_text_part(
+            &mut acc.parts,
+            "",
+            Some(earlier_sig.signature),
+            earlier_sig.allow_coalesce,
+        );
+    }
+    if healed.text_delta.is_empty() {
+        if let Some(sig) = attached_sig {
+            append_text_part(&mut acc.parts, "", Some(sig), allow_coalesce);
+        }
+    } else {
+        sink.emit(ProviderEvent::TextDelta {
+            delta: healed.text_delta.clone(),
+        })
+        .await?;
+        append_text_part(
+            &mut acc.parts,
+            &healed.text_delta,
+            attached_sig,
+            allow_coalesce,
+        );
+    }
+    Ok(())
+}
+
+pub(super) async fn emit_healed_flush(
+    acc: &mut StreamAccumulator,
+    tail: StreamHealChunk,
+    sink: &mut EventSink<'_>,
+) -> Result<(), VertexError> {
+    let mut pending_sigs = acc.hooks.drain_pending_text_signatures();
+    let buffered_allow_coalesce = acc.hooks.take_buffered_text_allow_coalesce();
+    let holdback_tail_sig = acc.hooks.take_holdback_tail_signature();
+    let (attached_sig, tail_allow_coalesce) = if tail.text_delta.is_empty() {
+        (None, buffered_allow_coalesce)
+    } else if pending_sigs
+        .last()
+        .is_some_and(|pending| pending.attaches_to_flushed_tail)
+    {
+        let attached = pending_sigs.pop();
+        let allow = buffered_allow_coalesce
+            && attached
+                .as_ref()
+                .is_none_or(|pending| pending.allow_coalesce);
+        (attached.map(|pending| pending.signature), allow)
+    } else if let Some(same_chunk_sig) = holdback_tail_sig {
+        (Some(same_chunk_sig), true)
+    } else {
+        (None, buffered_allow_coalesce)
+    };
+    emit_healed_chunk(
+        acc,
+        tail,
+        pending_sigs,
+        attached_sig,
+        tail_allow_coalesce,
+        sink,
+    )
+    .await
+}
+
+pub(super) async fn flush_healer_into_parts(
+    acc: &mut StreamAccumulator,
+    sink: &mut EventSink<'_>,
+) -> Result<(), VertexError> {
+    if let Some(tail) = acc.hooks.flush_healer()? {
+        emit_healed_flush(acc, tail, sink).await?;
+    }
+    Ok(())
 }

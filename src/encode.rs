@@ -49,7 +49,7 @@ use crate::{
 };
 
 /// Options controlling Vertex request encoding (contribution lookup, verbatim replay store,
-/// multimodal image payload resolution, and Wave 0 [`ModelRequestOptions`]).
+/// multimodal image payload resolution, and [`ModelRequestOptions`]).
 #[derive(Default)]
 pub struct EncodeOptions<'a> {
     pub contribution_resolver: Option<&'a dyn ContributionResolver>,

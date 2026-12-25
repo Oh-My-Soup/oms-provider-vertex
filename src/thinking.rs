@@ -1,9 +1,9 @@
 //! Gemini 2.5 `thinkingBudget` mapping, model-aware effort clamping, `ServiceTier` header
-//! routing, and `CacheRetention` resolution for Google Vertex AI (Wave 2A `P1-04`).
+//! routing, and `CacheRetention` resolution for Google Vertex AI.
 //!
 //! Aligns Vertex Gemini 2.5 integer `thinkingBudget` token counts (`off: 0`, clamped effort
 //! budgets) with `oms-model-catalog` and maps Gemini 3+ models onto discrete `thinkingLevel`
-//! wire values without breaking Wave 1 explicit [`VertexThinkingConfig`] overrides.
+//! wire values without breaking explicit [`VertexThinkingConfig`] overrides.
 
 use oms_contracts::{
     CacheRetention, EffortPolicy, ModelRequestOptions, ServiceTier, ThinkingEffort,

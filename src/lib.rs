@@ -32,11 +32,11 @@
 //! - **Native Multimodal `ImageRef` Wire Encoding**: Resolves [`oms_contracts::ContentBlock::ImageRef`]
 //!   via [`ImagePayloadResolver`] into Vertex Gemini `{"inlineData": {"mimeType": ..., "data": ...}}`
 //!   parts with fail-closed MIME allowlist, size-cap, and SHA-256 verification.
-//! - **Wave 0 [`oms_contracts::ModelRequestOptions`] Support**: Implements
+//! - **[`oms_contracts::ModelRequestOptions`] Support**: Implements
 //!   [`oms_sdk::Provider::stream_turn_with_options`] mapping [`oms_contracts::SamplingParams`] into
 //!   `generationConfig` (`temperature`, `topP`, `topK`, `maxOutputTokens`, `stopSequences`) and
 //!   [`oms_contracts::ServiceTier`] onto `x-vertex-ai-llm-shared-request-type`.
-//! - **Zero-SDK Native GCP Auth Chain (`auth.rs`, Wave 2A `P1-04`)**: Resolves GCP `OAuth2`
+//! - **Zero-SDK Native GCP Auth Chain (`auth.rs`)**: Resolves GCP `OAuth2`
 //!   bearer tokens across a 5-tier precedence chain (`GOOGLE_OAUTH_ACCESS_TOKEN`,
 //!   `GOOGLE_APPLICATION_CREDENTIALS` pure-Rust RS256 JWT exchange with `rsa`/`pkcs8`/`sha2`,
 //!   user ADC refresh-token exchange, opt-in bounded `gcloud` CLI fallback, and opt-in bounded

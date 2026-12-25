@@ -343,7 +343,7 @@ impl VertexAuthTransport for ReqwestVertexAuthTransport {
 
 /// Output captured from a bounded external auth command (such as `gcloud`).
 ///
-/// `stdout` is zeroized on drop and redacted in [`fmt::Debug`] (`R19`).
+/// Both `stdout` and `stderr` are zeroized on drop and omitted from [`fmt::Debug`] (`R19`).
 #[derive(Clone, PartialEq, Eq, ZeroizeOnDrop)]
 pub struct VertexCommandOutput {
     #[zeroize(skip)]
@@ -351,7 +351,6 @@ pub struct VertexCommandOutput {
     #[zeroize(skip)]
     pub exit_code: Option<i32>,
     pub stdout: Zeroizing<String>,
-    #[zeroize(skip)]
     pub stderr: String,
 }
 
@@ -436,7 +435,9 @@ impl VertexCommandRunner for ProcessCommandRunner {
             };
 
         let stdout = Zeroizing::new(String::from_utf8_lossy(&stdout_bytes).into_owned());
-        let stderr = scrub_error_message(&String::from_utf8_lossy(&stderr_bytes));
+        // Keep the full bounded stderr intact here so `VertexAuthChain::resolve_gcloud_cli_token`
+        // runs `StreamingLiteralRedactor` before excerpt truncation (`CS-55`, `R19`).
+        let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
         Ok(VertexCommandOutput {
             success: status.success(),
             exit_code: status.code(),

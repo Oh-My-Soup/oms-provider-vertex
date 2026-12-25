@@ -1,5 +1,5 @@
 //! Zero-SDK 5-tier GCP authentication chain (`VertexAuthChain`) and [`VertexAuthChainOptions`]
-//! (RFC-0001 R19, B5; Wave 2A `P1-04`).
+//! (`RFC-0001` `R19`, `B5`).
 
 use std::{
     collections::BTreeMap,
@@ -617,11 +617,8 @@ impl VertexAuthChain {
             .await?;
 
         if !output.success {
-            let detail = scrub_http_error_body(
-                output.stderr.trim().as_bytes(),
-                &[],
-                self.secret_redactor.as_ref(),
-            );
+            let detail =
+                scrub_http_error_body(output.stderr.as_bytes(), &[], self.secret_redactor.as_ref());
             return Err(VertexError::Auth(format!(
                 "`{}` exited with code {:?}: {}",
                 self.options.gcloud_program, output.exit_code, detail

@@ -1,5 +1,5 @@
 //! Vertex Gemini multimodal `inlineData` part encoding, tool-output image extraction,
-//! and `generationConfig` construction with Wave 0 [`ModelRequestOptions`].
+//! and `generationConfig` construction with [`ModelRequestOptions`].
 
 use oms_contracts::{BlobRef, ContentBlock, ModelRequestOptions, SamplingParams, ToolOutcome};
 use oms_provider_support::{
