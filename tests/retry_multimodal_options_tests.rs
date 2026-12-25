@@ -1,11 +1,11 @@
-//! Behavior-named Wave 1A regression tests for `oms-provider-vertex`:
+//! Behavior-named regression tests for `oms-provider-vertex`:
 //! - Pre-delta transient HTTP retries (`408`/`424`/`429`/`500`/`502`/`503`/`504`/`529`) +
 //!   `Retry-After` handling + `ScopedHttpCredentialBroker` & `RedirectPolicy::DenyAll` preservation
 //! - Non-retry invariant once any observable assistant delta has crossed downstream (`R9`, `R13`)
 //! - Benign empty-completion retries via `evaluate_empty_completion_retry`
 //! - Native multimodal Vertex `inlineData` encoding for `ContentBlock::ImageRef` + fail-closed
 //!   MIME allowlist, size-cap, SHA-256 digest, and missing-resolver rejections
-//! - Wave 0 `ModelRequestOptions` (`SamplingParams`, `ServiceTier`, `CacheRetention`) via
+//! - `ModelRequestOptions` (`SamplingParams`, `ServiceTier`, `CacheRetention`) via
 //!   `Provider::stream_turn_with_options`
 
 #![forbid(unsafe_code)]
@@ -191,8 +191,8 @@ fn mk_plan(turn_id: u64, messages: Vec<CanonicalMessage>) -> ProviderRequestPlan
         projection_constraints: None,
         cache_routing_key: None,
         prefix_fingerprint: None,
-        authorization_domain: AuthorizationDomain::new("domain-vertex-wave1a").unwrap(),
-        plan_digest: ContentDigest::sha256_of(format!("vertex-wave1a-{turn_id}").as_bytes()),
+        authorization_domain: AuthorizationDomain::new("domain-vertex-retry-opts").unwrap(),
+        plan_digest: ContentDigest::sha256_of(format!("vertex-retry-opts-{turn_id}").as_bytes()),
     }
 }
 
@@ -347,11 +347,11 @@ struct ScriptedHttpReply {
 
 fn mock_config() -> VertexGeminiConfig {
     VertexGeminiConfig::new(
-        "gcp-wave1a-proj",
+        "gcp-retry-opts-proj",
         VertexLocation::Global,
         "gemini-2.5-pro",
-        ProviderAccountAffinity::new("acct-wave1a").unwrap(),
-        SecretHandleId::new("vertex-wave1a-oauth").unwrap(),
+        ProviderAccountAffinity::new("acct-retry-opts").unwrap(),
+        SecretHandleId::new("vertex-retry-opts-oauth").unwrap(),
     )
 }
 
@@ -1304,7 +1304,7 @@ async fn multimodal_image_ref_fails_closed_on_invalid_mime_oversized_tampered_an
 }
 
 // ============================================================================
-// 5. Wave 0 ModelRequestOptions (`SamplingParams`, `ServiceTier`, `CacheRetention`)
+// 5. ModelRequestOptions (`SamplingParams`, `ServiceTier`, `CacheRetention`)
 // ============================================================================
 
 #[tokio::test]

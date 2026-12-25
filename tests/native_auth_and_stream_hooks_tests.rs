@@ -1773,7 +1773,7 @@ async fn stream_markup_healer_routes_leaked_tags_and_strips_harmony_and_dsml_acr
         "thoughtSignature attachment must still be preserved when StreamMarkupHealer is active"
     );
 
-    // Default provider (hooks disabled): preserves raw Wave 1 passthrough verbatim.
+    // Default provider (hooks disabled): preserves raw passthrough verbatim.
     let raw_broker = Arc::new(StaticResponseBroker::new(vec![sse_response]));
     let raw_provider = VertexGeminiProvider::new(config, raw_broker).unwrap();
     let (tx_raw, _rx_raw) = mpsc::channel(64);
@@ -2312,19 +2312,19 @@ async fn auth_broker_concurrent_refresh_and_invalidation_preserve_monotonic_cred
     let auth_broker = Arc::new(VertexAuthBroker::new(chain, scoped_broker, registration));
     let provider = Arc::new(VertexGeminiProvider::new(config, auth_broker.clone()).unwrap());
 
-    // Wave 1: 4 concurrent requests register initial token without spurious epoch bump.
+    // Batch 1: 4 concurrent requests register initial token without spurious epoch bump.
     let mut handles = Vec::new();
     for _ in 0..4 {
         let prov = provider.clone();
         handles.push(tokio::spawn(async move {
             let (tx, _rx) = mpsc::channel(16);
-            prov.stream_turn(user_plan("gemini-2.5-pro", "wave 1"), tx)
+            prov.stream_turn(user_plan("gemini-2.5-pro", "batch 1"), tx)
                 .await
-                .expect("wave 1 turn must succeed without StaleEpoch")
+                .expect("batch 1 turn must succeed without StaleEpoch")
         }));
     }
     for handle in handles {
-        handle.await.expect("join wave 1");
+        handle.await.expect("join batch 1");
     }
     assert_eq!(
         epochs.current().capability_epoch,
@@ -2343,14 +2343,14 @@ async fn auth_broker_concurrent_refresh_and_invalidation_preserve_monotonic_cred
         let prov = provider.clone();
         handles_two.push(tokio::spawn(async move {
             let (tx, _rx) = mpsc::channel(16);
-            prov.stream_turn(user_plan("gemini-2.5-pro", "wave 2"), tx)
+            prov.stream_turn(user_plan("gemini-2.5-pro", "batch 2"), tx)
                 .await
-                .expect("wave 2 turn must succeed without StaleEpoch")
+                .expect("batch 2 turn must succeed without StaleEpoch")
         }));
     }
     inval_task.await.expect("join invalidation");
     for handle in handles_two {
-        handle.await.expect("join wave 2");
+        handle.await.expect("join batch 2");
     }
     vertex_server.await.expect("join vertex server");
 
@@ -3192,4 +3192,820 @@ async fn auth_chain_preserves_both_cli_and_metadata_errors_when_both_opt_in_fall
         !msg.contains("LEAKED_CLI_TOKEN") && !msg.contains(session_secret),
         "combined error must redact secrets from both fallback tiers: {msg}"
     );
+}
+
+#[tokio::test]
+async fn stream_markup_healer_does_not_attach_earlier_thinking_signature_onto_subsequent_unsigned_buffered_tail()
+ {
+    let config = VertexGeminiConfig::new(
+        "gcp-sig-flush",
+        VertexLocation::Global,
+        "gemini-2.5-pro",
+        ProviderAccountAffinity::new("acct-sig-flush").unwrap(),
+        SecretHandleId::new("vertex-sig-flush-handle").unwrap(),
+    );
+    let ctx = ParseContext {
+        turn_id: TurnId::new(1),
+        covered_entries: vec![1],
+        base_projection_digest: ContentDigest::sha256_of(b"sig-flush-ctx"),
+        compatibility_key: config.compatibility_key(),
+        now_unix_ms: SystemClock.now_unix_ms(),
+    };
+    let hooks = VertexStreamHooks::new().with_stream_heal(Some(StreamHealConfig::default()));
+
+    let parse_and_replay = |frames: Vec<Value>| {
+        let config = config.clone();
+        let ctx = ctx.clone();
+        async move {
+            let sse: Vec<Vec<u8>> = frames
+                .iter()
+                .map(|frame| format!("data: {frame}\n\n").into_bytes())
+                .collect();
+            let store = InMemoryReplayPayloadStore::new();
+            let (tx, rx) = mpsc::channel(32);
+            let res = parse_vertex_chunks_with_hooks(
+                sse,
+                &ctx,
+                &LogicalCallIdAllocator::default(),
+                Some(&store),
+                hooks,
+                &tx,
+            )
+            .await
+            .expect("healed stream succeeds");
+            drop(tx);
+            let _ = drain_events(rx).await;
+
+            let raw_signed = load_verified_payload(&store, &res.replay_attachments[0].payload_ref)
+                .expect("load signed payload")
+                .expect("signed payload present");
+            let signed_payload: VertexSignedBlocksPayload =
+                serde_json::from_slice(&raw_signed).expect("decode signed payload");
+
+            let mut replay_plan = user_plan("gemini-2.5-pro", "follow up");
+            replay_plan.messages.push(CanonicalMessage {
+                entry_id: 2,
+                parent_entry_id: Some(1),
+                turn_id: TurnId::new(1),
+                role: MessageRole::Assistant,
+                content: res.assistant_content.clone(),
+                created_at_unix_ms: 1_700_800_000_100,
+                injection_receipts: Vec::new(),
+            });
+            replay_plan.messages.push(CanonicalMessage {
+                entry_id: 3,
+                parent_entry_id: Some(2),
+                turn_id: TurnId::new(2),
+                role: MessageRole::User,
+                content: vec![ContentBlock::Text {
+                    text: "continue".to_owned(),
+                }],
+                created_at_unix_ms: 1_700_800_000_200,
+                injection_receipts: Vec::new(),
+            });
+            replay_plan.replay_attachments = res.replay_attachments.clone();
+            let encoded = encode_vertex_request_with_options(
+                &config,
+                &replay_plan,
+                &EncodeOptions::new().with_replay_store(&store),
+            )
+            .expect("encode replay");
+            (
+                res,
+                signed_payload,
+                encoded.body["contents"][1]["parts"].clone(),
+            )
+        }
+    };
+
+    // Case 1: Completed signed thinking-only chunk followed by unsigned partial markup prefix
+    // (`<thi`) right before EOF keeps SIG_THINK on its own empty signed part.
+    let (res_eof, signed_eof, replayed_eof) = parse_and_replay(vec![
+        json!({
+            "responseId": "vtx_think_then_buf_eof",
+            "candidates": [{
+                "content": { "role": "model", "parts": [{ "text": "<think>private</think>", "thoughtSignature": "SIG_THINK" }] }
+            }]
+        }),
+        json!({
+            "responseId": "vtx_think_then_buf_eof",
+            "candidates": [{
+                "content": { "role": "model", "parts": [{ "text": "<thi" }] },
+                "finishReason": "STOP"
+            }]
+        }),
+    ])
+    .await;
+    assert_eq!(
+        res_eof.assistant_content,
+        vec![
+            ContentBlock::Reasoning {
+                text: "private".to_owned(),
+                signature: None,
+            },
+            ContentBlock::Text {
+                text: "<thi".to_owned(),
+            },
+        ]
+    );
+    assert_eq!(signed_eof.parts.len(), 1);
+    assert_eq!(signed_eof.parts[0].thought_signature, "SIG_THINK");
+    assert_eq!(signed_eof.parts[0].text.as_deref(), Some(""));
+    assert_eq!(
+        replayed_eof,
+        json!([
+            { "text": "", "thoughtSignature": "SIG_THINK" },
+            { "text": "<thi" }
+        ])
+    );
+
+    // Case 2: Signed thinking-only chunk followed by unsigned `<` before a `functionCall` boundary
+    // keeps SIG_THINK separate from `<`.
+    let (_res_fc, signed_fc, replayed_fc) = parse_and_replay(vec![
+        json!({
+            "responseId": "vtx_think_then_buf_fc",
+            "candidates": [{
+                "content": { "role": "model", "parts": [{ "text": "<think>plan</think>", "thoughtSignature": "SIG_THINK_FC" }] }
+            }]
+        }),
+        json!({
+            "responseId": "vtx_think_then_buf_fc",
+            "candidates": [{
+                "content": { "role": "model", "parts": [{ "text": "<" }] }
+            }]
+        }),
+        json!({
+            "responseId": "vtx_think_then_buf_fc",
+            "candidates": [{
+                "content": { "role": "model", "parts": [{ "functionCall": { "id": "fc_1", "name": "lookup", "args": { "q": "x" } } }] },
+                "finishReason": "STOP"
+            }]
+        }),
+    ])
+    .await;
+    assert_eq!(signed_fc.parts.len(), 1);
+    assert_eq!(signed_fc.parts[0].thought_signature, "SIG_THINK_FC");
+    assert_eq!(signed_fc.parts[0].text.as_deref(), Some(""));
+    assert_eq!(
+        replayed_fc,
+        json!([
+            { "text": "", "thoughtSignature": "SIG_THINK_FC" },
+            { "text": "<" },
+            { "functionCall": { "id": "fc_1", "name": "lookup", "args": { "q": "x" } } }
+        ])
+    );
+
+    // Case 3: Signed thinking-only chunk followed by unsigned `<thi` before a native `thought`
+    // boundary keeps SIG_THINK separate from `<thi`.
+    let (_res_th, signed_th, replayed_th) = parse_and_replay(vec![
+        json!({
+            "responseId": "vtx_think_then_buf_thought",
+            "candidates": [{
+                "content": { "role": "model", "parts": [{ "text": "<think>first</think>", "thoughtSignature": "SIG_THINK_TH" }] }
+            }]
+        }),
+        json!({
+            "responseId": "vtx_think_then_buf_thought",
+            "candidates": [{
+                "content": { "role": "model", "parts": [{ "text": "<thi" }] }
+            }]
+        }),
+        json!({
+            "responseId": "vtx_think_then_buf_thought",
+            "candidates": [{
+                "content": { "role": "model", "parts": [{ "thought": true, "text": "native thought", "thoughtSignature": "SIG_NATIVE" }] },
+                "finishReason": "STOP"
+            }]
+        }),
+    ])
+    .await;
+    assert_eq!(signed_th.parts.len(), 2);
+    assert_eq!(signed_th.parts[0].thought_signature, "SIG_THINK_TH");
+    assert_eq!(signed_th.parts[0].text.as_deref(), Some(""));
+    assert_eq!(signed_th.parts[1].thought_signature, "SIG_NATIVE");
+    assert_eq!(signed_th.parts[1].kind, VertexSignedPartKind::Thought);
+    assert_eq!(
+        replayed_th,
+        json!([
+            { "text": "", "thoughtSignature": "SIG_THINK_TH" },
+            { "text": "<thi" },
+            { "thought": true, "text": "native thought", "thoughtSignature": "SIG_NATIVE" }
+        ])
+    );
+
+    // Case 4: Multi-chunk thinking where an unsigned chunk closes `</think>` AND starts buffering
+    // `<thi` before EOF still keeps the earlier thinking signature separate from `<thi`.
+    let (_res_multi, signed_multi, replayed_multi) = parse_and_replay(vec![
+        json!({
+            "responseId": "vtx_think_split_buf_eof",
+            "candidates": [{
+                "content": { "role": "model", "parts": [{ "text": "<think>part one", "thoughtSignature": "SIG_OPEN" }] }
+            }]
+        }),
+        json!({
+            "responseId": "vtx_think_split_buf_eof",
+            "candidates": [{
+                "content": { "role": "model", "parts": [{ "text": " part two</think><thi" }] },
+                "finishReason": "STOP"
+            }]
+        }),
+    ])
+    .await;
+    assert_eq!(signed_multi.parts.len(), 1);
+    assert_eq!(signed_multi.parts[0].thought_signature, "SIG_OPEN");
+    assert_eq!(signed_multi.parts[0].text.as_deref(), Some(""));
+    assert_eq!(
+        replayed_multi,
+        json!([
+            { "text": "", "thoughtSignature": "SIG_OPEN" },
+            { "text": "<thi" }
+        ])
+    );
+}
+
+#[tokio::test]
+async fn stream_markup_healer_does_not_attach_earlier_buffered_signature_onto_unsigned_continuation_on_flush()
+ {
+    let config = VertexGeminiConfig::new(
+        "gcp-sig-cont",
+        VertexLocation::Global,
+        "gemini-2.5-pro",
+        ProviderAccountAffinity::new("acct-sig-cont").unwrap(),
+        SecretHandleId::new("vertex-sig-cont-handle").unwrap(),
+    );
+    let ctx = ParseContext {
+        turn_id: TurnId::new(1),
+        covered_entries: vec![1],
+        base_projection_digest: ContentDigest::sha256_of(b"sig-cont-ctx"),
+        compatibility_key: config.compatibility_key(),
+        now_unix_ms: SystemClock.now_unix_ms(),
+    };
+    let hooks = VertexStreamHooks::new().with_stream_heal(Some(StreamHealConfig::default()));
+
+    let parse_and_replay = |frames: Vec<Value>| {
+        let config = config.clone();
+        let ctx = ctx.clone();
+        async move {
+            let sse: Vec<Vec<u8>> = frames
+                .iter()
+                .map(|frame| format!("data: {frame}\n\n").into_bytes())
+                .collect();
+            let store = InMemoryReplayPayloadStore::new();
+            let (tx, rx) = mpsc::channel(32);
+            let res = parse_vertex_chunks_with_hooks(
+                sse,
+                &ctx,
+                &LogicalCallIdAllocator::default(),
+                Some(&store),
+                hooks,
+                &tx,
+            )
+            .await
+            .expect("healed buffered stream succeeds");
+            drop(tx);
+            let _ = drain_events(rx).await;
+
+            let raw_signed = load_verified_payload(&store, &res.replay_attachments[0].payload_ref)
+                .expect("load signed payload")
+                .expect("signed payload present");
+            let signed_payload: VertexSignedBlocksPayload =
+                serde_json::from_slice(&raw_signed).expect("decode signed payload");
+
+            let mut replay_plan = user_plan("gemini-2.5-pro", "follow up");
+            replay_plan.messages.push(CanonicalMessage {
+                entry_id: 2,
+                parent_entry_id: Some(1),
+                turn_id: TurnId::new(1),
+                role: MessageRole::Assistant,
+                content: res.assistant_content.clone(),
+                created_at_unix_ms: 1_700_800_000_100,
+                injection_receipts: Vec::new(),
+            });
+            replay_plan.messages.push(CanonicalMessage {
+                entry_id: 3,
+                parent_entry_id: Some(2),
+                turn_id: TurnId::new(2),
+                role: MessageRole::User,
+                content: vec![ContentBlock::Text {
+                    text: "continue".to_owned(),
+                }],
+                created_at_unix_ms: 1_700_800_000_200,
+                injection_receipts: Vec::new(),
+            });
+            replay_plan.replay_attachments = res.replay_attachments.clone();
+            let encoded = encode_vertex_request_with_options(
+                &config,
+                &replay_plan,
+                &EncodeOptions::new().with_replay_store(&store),
+            )
+            .expect("encode replay");
+            (signed_payload, encoded.body["contents"][1]["parts"].clone())
+        }
+    };
+
+    // Case 1: Signed buffered chunk (`<thi` + SIG_1) followed by unsigned buffered continuation
+    // (`n`) before EOF keeps SIG_1 on a separate empty part rather than signing `<thin`.
+    let (signed_eof, replayed_eof) = parse_and_replay(vec![
+        json!({
+            "responseId": "vtx_buf_cont_eof",
+            "candidates": [{
+                "content": { "role": "model", "parts": [{ "text": "<thi", "thoughtSignature": "SIG_1" }] }
+            }]
+        }),
+        json!({
+            "responseId": "vtx_buf_cont_eof",
+            "candidates": [{
+                "content": { "role": "model", "parts": [{ "text": "n" }] },
+                "finishReason": "STOP"
+            }]
+        }),
+    ])
+    .await;
+    assert_eq!(signed_eof.parts.len(), 1);
+    assert_eq!(signed_eof.parts[0].thought_signature, "SIG_1");
+    assert_eq!(signed_eof.parts[0].text.as_deref(), Some(""));
+    assert_eq!(
+        replayed_eof,
+        json!([
+            { "text": "", "thoughtSignature": "SIG_1" },
+            { "text": "<thin" }
+        ])
+    );
+
+    // Case 2: Same signed buffered chunk + unsigned continuation flushed by a `functionCall` boundary.
+    let (signed_fc, replayed_fc) = parse_and_replay(vec![
+        json!({
+            "responseId": "vtx_buf_cont_fc",
+            "candidates": [{
+                "content": { "role": "model", "parts": [{ "text": "<thi", "thoughtSignature": "SIG_1_FC" }] }
+            }]
+        }),
+        json!({
+            "responseId": "vtx_buf_cont_fc",
+            "candidates": [{
+                "content": { "role": "model", "parts": [{ "text": "n" }] }
+            }]
+        }),
+        json!({
+            "responseId": "vtx_buf_cont_fc",
+            "candidates": [{
+                "content": { "role": "model", "parts": [{ "functionCall": { "id": "fc_2", "name": "run", "args": {} } }] },
+                "finishReason": "STOP"
+            }]
+        }),
+    ])
+    .await;
+    assert_eq!(signed_fc.parts.len(), 1);
+    assert_eq!(signed_fc.parts[0].thought_signature, "SIG_1_FC");
+    assert_eq!(signed_fc.parts[0].text.as_deref(), Some(""));
+    assert_eq!(
+        replayed_fc,
+        json!([
+            { "text": "", "thoughtSignature": "SIG_1_FC" },
+            { "text": "<thin" },
+            { "functionCall": { "id": "fc_2", "name": "run", "args": {} } }
+        ])
+    );
+
+    // Case 3: Positive control — unsigned buffered prefix (`<th`) closed by signed continuation
+    // (`i` + SIG_CLOSE) before EOF attaches SIG_CLOSE onto `<thi`.
+    let (signed_pos, replayed_pos) = parse_and_replay(vec![
+        json!({
+            "responseId": "vtx_buf_pos_close",
+            "candidates": [{
+                "content": { "role": "model", "parts": [{ "text": "<th" }] }
+            }]
+        }),
+        json!({
+            "responseId": "vtx_buf_pos_close",
+            "candidates": [{
+                "content": { "role": "model", "parts": [{ "text": "i", "thoughtSignature": "SIG_CLOSE" }] },
+                "finishReason": "STOP"
+            }]
+        }),
+    ])
+    .await;
+    assert_eq!(signed_pos.parts.len(), 1);
+    assert_eq!(signed_pos.parts[0].thought_signature, "SIG_CLOSE");
+    assert_eq!(signed_pos.parts[0].text.as_deref(), Some("<thi"));
+    assert_eq!(
+        replayed_pos,
+        json!([
+            { "text": "<thi", "thoughtSignature": "SIG_CLOSE" }
+        ])
+    );
+
+    // Case 4: Positive control — repeated identical signature across buffered continuation
+    // coalesces cleanly into a single signed `<thin` part.
+    let (signed_same, replayed_same) = parse_and_replay(vec![
+        json!({
+            "responseId": "vtx_buf_pos_same",
+            "candidates": [{
+                "content": { "role": "model", "parts": [{ "text": "<thi", "thoughtSignature": "SIG_SAME" }] }
+            }]
+        }),
+        json!({
+            "responseId": "vtx_buf_pos_same",
+            "candidates": [{
+                "content": { "role": "model", "parts": [{ "text": "n", "thoughtSignature": "SIG_SAME" }] },
+                "finishReason": "STOP"
+            }]
+        }),
+    ])
+    .await;
+    assert_eq!(signed_same.parts.len(), 1);
+    assert_eq!(signed_same.parts[0].thought_signature, "SIG_SAME");
+    assert_eq!(signed_same.parts[0].text.as_deref(), Some("<thin"));
+    assert_eq!(
+        replayed_same,
+        json!([
+            { "text": "<thin", "thoughtSignature": "SIG_SAME" }
+        ])
+    );
+
+    // Case 5: Single signed chunk with visible prefix + trailing holdback (`Partial <thi` +
+    // SIG_WHOLE) coalesces its flushed tail back onto the same signed part at EOF, whereas a
+    // subsequent unsigned continuation (`n`) stays unsigned without duplicating SIG_WHOLE.
+    let (signed_whole, replayed_whole) = parse_and_replay(vec![json!({
+        "responseId": "vtx_buf_whole_chunk",
+        "candidates": [{
+            "content": { "role": "model", "parts": [{ "text": "Partial <thi", "thoughtSignature": "SIG_WHOLE" }] },
+            "finishReason": "STOP"
+        }]
+    })])
+    .await;
+    assert_eq!(signed_whole.parts.len(), 1);
+    assert_eq!(signed_whole.parts[0].thought_signature, "SIG_WHOLE");
+    assert_eq!(signed_whole.parts[0].text.as_deref(), Some("Partial <thi"));
+    assert_eq!(
+        replayed_whole,
+        json!([
+            { "text": "Partial <thi", "thoughtSignature": "SIG_WHOLE" }
+        ])
+    );
+
+    let (signed_split_unsigned, replayed_split_unsigned) = parse_and_replay(vec![
+        json!({
+            "responseId": "vtx_buf_whole_then_unsigned",
+            "candidates": [{
+                "content": { "role": "model", "parts": [{ "text": "Partial <thi", "thoughtSignature": "SIG_WHOLE" }] }
+            }]
+        }),
+        json!({
+            "responseId": "vtx_buf_whole_then_unsigned",
+            "candidates": [{
+                "content": { "role": "model", "parts": [{ "text": "n" }] },
+                "finishReason": "STOP"
+            }]
+        }),
+    ])
+    .await;
+    assert_eq!(signed_split_unsigned.parts.len(), 1);
+    assert_eq!(
+        signed_split_unsigned.parts[0].thought_signature,
+        "SIG_WHOLE"
+    );
+    assert_eq!(
+        signed_split_unsigned.parts[0].text.as_deref(),
+        Some("Partial ")
+    );
+    assert_eq!(
+        replayed_split_unsigned,
+        json!([
+            { "text": "Partial ", "thoughtSignature": "SIG_WHOLE" },
+            { "text": "<thin" }
+        ])
+    );
+}
+
+#[tokio::test]
+async fn stream_markup_healer_preserves_non_coalescing_part_boundaries_for_stripped_and_buffered_signed_parts()
+ {
+    let config = VertexGeminiConfig::new(
+        "gcp-sig-part-idx",
+        VertexLocation::Global,
+        "gemini-2.5-pro",
+        ProviderAccountAffinity::new("acct-sig-part-idx").unwrap(),
+        SecretHandleId::new("vertex-sig-part-idx-handle").unwrap(),
+    );
+    let ctx = ParseContext {
+        turn_id: TurnId::new(1),
+        covered_entries: vec![1],
+        base_projection_digest: ContentDigest::sha256_of(b"sig-part-idx-ctx"),
+        compatibility_key: config.compatibility_key(),
+        now_unix_ms: SystemClock.now_unix_ms(),
+    };
+    let hooks = VertexStreamHooks::new().with_stream_heal(Some(StreamHealConfig::default()));
+
+    let parse_and_replay = |frames: Vec<Value>| {
+        let config = config.clone();
+        let ctx = ctx.clone();
+        async move {
+            let sse: Vec<Vec<u8>> = frames
+                .iter()
+                .map(|frame| format!("data: {frame}\n\n").into_bytes())
+                .collect();
+            let store = InMemoryReplayPayloadStore::new();
+            let (tx, rx) = mpsc::channel(32);
+            let res = parse_vertex_chunks_with_hooks(
+                sse,
+                &ctx,
+                &LogicalCallIdAllocator::default(),
+                Some(&store),
+                hooks,
+                &tx,
+            )
+            .await
+            .expect("multi-part healed stream succeeds");
+            drop(tx);
+            let _ = drain_events(rx).await;
+
+            let mut replay_plan = user_plan("gemini-2.5-pro", "follow up");
+            replay_plan.messages.push(CanonicalMessage {
+                entry_id: 2,
+                parent_entry_id: Some(1),
+                turn_id: TurnId::new(1),
+                role: MessageRole::Assistant,
+                content: res.assistant_content.clone(),
+                created_at_unix_ms: 1_700_800_000_100,
+                injection_receipts: Vec::new(),
+            });
+            replay_plan.messages.push(CanonicalMessage {
+                entry_id: 3,
+                parent_entry_id: Some(2),
+                turn_id: TurnId::new(2),
+                role: MessageRole::User,
+                content: vec![ContentBlock::Text {
+                    text: "continue".to_owned(),
+                }],
+                created_at_unix_ms: 1_700_800_000_200,
+                injection_receipts: Vec::new(),
+            });
+            replay_plan.replay_attachments = res.replay_attachments.clone();
+            let encoded = encode_vertex_request_with_options(
+                &config,
+                &replay_plan,
+                &EncodeOptions::new().with_replay_store(&store),
+            )
+            .expect("encode replay");
+            encoded.body["contents"][1]["parts"].clone()
+        }
+    };
+
+    // Case 1: Signed stripped-markup `part_1` (`part_idx > 0`) must NOT coalesce backwards onto
+    // unsigned `part_0`.
+    let replayed_stripped = parse_and_replay(vec![json!({
+        "responseId": "vtx_part1_stripped",
+        "candidates": [{
+            "content": { "role": "model", "parts": [
+                { "text": "Unsigned part zero" },
+                { "text": "<|end|>", "thoughtSignature": "SIG_STRIP" }
+            ] },
+            "finishReason": "STOP"
+        }]
+    })])
+    .await;
+    assert_eq!(
+        replayed_stripped,
+        json!([
+            { "text": "Unsigned part zero" },
+            { "text": "", "thoughtSignature": "SIG_STRIP" }
+        ])
+    );
+
+    // Case 2: Signed buffered `part_1` (`<thi` + SIG_BUF) followed by unsigned visible text in the
+    // next chunk must NOT coalesce SIG_BUF backwards onto `part_0`.
+    let replayed_buffered_visible = parse_and_replay(vec![
+        json!({
+            "responseId": "vtx_part1_buffered_visible",
+            "candidates": [{
+                "content": { "role": "model", "parts": [
+                    { "text": "Unsigned part zero" },
+                    { "text": "<thi", "thoughtSignature": "SIG_BUF" }
+                ] }
+            }]
+        }),
+        json!({
+            "responseId": "vtx_part1_buffered_visible",
+            "candidates": [{
+                "content": { "role": "model", "parts": [{ "text": "s is visible" }] },
+                "finishReason": "STOP"
+            }]
+        }),
+    ])
+    .await;
+    assert_eq!(
+        replayed_buffered_visible,
+        json!([
+            { "text": "Unsigned part zero" },
+            { "text": "", "thoughtSignature": "SIG_BUF" },
+            { "text": "<this is visible" }
+        ])
+    );
+
+    // Case 3: Signed buffered `part_1` (`<thi` + SIG_BUF_EOF) flushed at EOF must remain separate
+    // from unsigned `part_0`.
+    let replayed_buffered_eof = parse_and_replay(vec![json!({
+        "responseId": "vtx_part1_buffered_eof",
+        "candidates": [{
+            "content": { "role": "model", "parts": [
+                { "text": "Unsigned part zero" },
+                { "text": "<thi", "thoughtSignature": "SIG_BUF_EOF" }
+            ] },
+            "finishReason": "STOP"
+        }]
+    })])
+    .await;
+    assert_eq!(
+        replayed_buffered_eof,
+        json!([
+            { "text": "Unsigned part zero" },
+            { "text": "<thi", "thoughtSignature": "SIG_BUF_EOF" }
+        ])
+    );
+
+    // Case 4: Empty thinking block spanning `part_1` (`<think>`) into next chunk (`</think>` +
+    // SIG_EMPTY_THINK) must NOT coalesce SIG_EMPTY_THINK backwards onto unsigned `part_0`.
+    let replayed_empty_think = parse_and_replay(vec![
+        json!({
+            "responseId": "vtx_part1_empty_think",
+            "candidates": [{
+                "content": { "role": "model", "parts": [
+                    { "text": "Unsigned part zero" },
+                    { "text": "<think>" }
+                ] }
+            }]
+        }),
+        json!({
+            "responseId": "vtx_part1_empty_think",
+            "candidates": [{
+                "content": { "role": "model", "parts": [{ "text": "</think>", "thoughtSignature": "SIG_EMPTY_THINK" }] },
+                "finishReason": "STOP"
+            }]
+        }),
+    ])
+    .await;
+    assert_eq!(
+        replayed_empty_think,
+        json!([
+            { "text": "Unsigned part zero" },
+            { "text": "", "thoughtSignature": "SIG_EMPTY_THINK" }
+        ])
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn process_command_runner_scrubs_redactor_secrets_with_special_bytes_before_truncation() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = TempDir::new().expect("tempdir");
+    let empty_home = dir.path().join("home");
+    std::fs::create_dir_all(&empty_home).expect("create empty home");
+
+    let raw_adc_secret = "1//0gVERTEX_GCLOUD_SECRET/alpha+beta=gamma";
+    let encoded_adc_secret: String =
+        form_urlencoded::byte_serialize(raw_adc_secret.as_bytes()).collect();
+    let punct_secret = "svc@corp$GCLOUD_PUNCT&SECRET_VALUE";
+    let space_secret = "gcloud secret phrase with spaces XYZ";
+
+    let shared_redactor = StreamingLiteralRedactor::with_default_limit(vec![
+        ProtectedSecret::new(
+            "adc_encoded",
+            encoded_adc_secret.as_str(),
+            b"[REDACTED]".to_vec(),
+        ),
+        ProtectedSecret::new("punct_secret", punct_secret, b"[REDACTED]".to_vec()),
+        ProtectedSecret::new("space_secret", space_secret, b"[REDACTED]".to_vec()),
+    ])
+    .expect("build redactor");
+
+    // 496 bytes of padding so each secret straddles the 512-byte excerpt truncation boundary.
+    let pad = "pad ".repeat(124);
+    assert_eq!(pad.len(), 496);
+
+    let cases: &[(&str, &str, &[&str])] = &[
+        (
+            "gcloud_encoded.sh",
+            &encoded_adc_secret,
+            &[
+                "1%2F%2F",
+                "0gVERTEX_GCLOUD",
+                "VERTEX_GCLOUD_SECRET",
+                "alpha%2Fbeta",
+            ],
+        ),
+        (
+            "gcloud_punct.sh",
+            punct_secret,
+            &["svc@corp", "GCLOUD_PUNCT", "SECRET_VALUE"],
+        ),
+        (
+            "gcloud_space.sh",
+            space_secret,
+            &["gcloud secret", "phrase with", "spaces XYZ"],
+        ),
+    ];
+
+    for &(script_name, secret_payload, forbidden_fragments) in cases {
+        let script_path = dir.path().join(script_name);
+        let stderr_file = dir.path().join(format!("{script_name}.stderr"));
+        let full_stderr = format!("{pad}detail={secret_payload} trailing_after_512_bytes\n");
+        std::fs::write(&stderr_file, &full_stderr).expect("write stderr fixture");
+        let script_body = format!("#!/bin/sh\ncat '{}' >&2\nexit 1\n", stderr_file.display());
+        std::fs::write(&script_path, script_body).expect("write script");
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod script");
+
+        let chain = VertexAuthChain::new(
+            Arc::new(MapVertexEnv::new().with_home_dir(&empty_home)),
+            Arc::new(MockAuthTransport::returning(Err(VertexError::Auth(
+                "http unused".to_owned(),
+            )))),
+            Arc::new(ProcessCommandRunner),
+            Arc::new(SystemClock),
+            VertexAuthChainOptions::new()
+                .with_allow_gcloud_cli(true)
+                .with_gcloud_program(script_path.to_string_lossy().into_owned()),
+        )
+        .with_secret_redactor(shared_redactor.clone());
+
+        let err = chain.resolve().await.unwrap_err();
+        assert!(matches!(err, VertexError::Auth(_)));
+        let msg = err.to_string();
+        assert!(
+            msg.contains("exited with code Some(1)"),
+            "expected non-zero gcloud exit diagnostic for {script_name}: {msg}"
+        );
+        for &fragment in forbidden_fragments {
+            assert!(
+                !msg.contains(fragment),
+                "ProcessCommandRunner -> resolve_gcloud_cli_token leaked `{fragment}` for {script_name}: {msg}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn gcloud_cli_error_scrubs_special_byte_session_secrets_straddling_excerpt_limit() {
+    let empty_home = TempDir::new().expect("empty home");
+    let encoded_secret: String =
+        form_urlencoded::byte_serialize(b"1//0gCROSS_PLATFORM/secret+val=1").collect();
+    let punct_secret = "acct@domain$SPECIAL_TOKEN&tail";
+    let space_secret = "multi word registered session secret";
+
+    let shared_redactor = StreamingLiteralRedactor::with_default_limit(vec![
+        ProtectedSecret::new(
+            "cp_encoded",
+            encoded_secret.as_str(),
+            b"[REDACTED]".to_vec(),
+        ),
+        ProtectedSecret::new("cp_punct", punct_secret, b"[REDACTED]".to_vec()),
+        ProtectedSecret::new("cp_space", space_secret, b"[REDACTED]".to_vec()),
+    ])
+    .expect("build redactor");
+
+    // Verify VertexCommandOutput Debug redacts stderr as well as stdout.
+    let output_dbg = format!(
+        "{:?}",
+        VertexCommandOutput {
+            success: false,
+            exit_code: Some(1),
+            stdout: Zeroizing::new(punct_secret.to_owned()),
+            stderr: format!("leaked {encoded_secret} {punct_secret} {space_secret}"),
+        }
+    );
+    assert!(!output_dbg.contains(&encoded_secret));
+    assert!(!output_dbg.contains(punct_secret));
+    assert!(!output_dbg.contains(space_secret));
+
+    let pad = "pad ".repeat(124);
+    for (secret, forbidden) in [
+        (encoded_secret.as_str(), "0gCROSS_PLATFORM"),
+        (punct_secret, "acct@domain"),
+        (space_secret, "multi word registered"),
+    ] {
+        let runner = Arc::new(MockCommandRunner::returning(Ok(VertexCommandOutput {
+            success: false,
+            exit_code: Some(1),
+            stdout: Zeroizing::new(String::new()),
+            stderr: format!("{pad}detail={secret} tail"),
+        })));
+        let chain = VertexAuthChain::new(
+            Arc::new(MapVertexEnv::new().with_home_dir(empty_home.path())),
+            Arc::new(MockAuthTransport::returning(Err(VertexError::Auth(
+                "http unused".to_owned(),
+            )))),
+            runner,
+            Arc::new(SystemClock),
+            VertexAuthChainOptions::new().with_allow_gcloud_cli(true),
+        )
+        .with_secret_redactor(shared_redactor.clone());
+
+        let msg = chain.resolve().await.unwrap_err().to_string();
+        assert!(
+            !msg.contains(forbidden) && !msg.contains(secret),
+            "gcloud error leaked `{forbidden}`: {msg}"
+        );
+    }
 }
