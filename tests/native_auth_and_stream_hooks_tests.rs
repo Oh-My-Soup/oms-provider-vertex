@@ -29,18 +29,21 @@ use oms_contracts::{
     ThinkingEffort, TurnId,
 };
 use oms_provider_vertex::{
-    Clock, FixedClock, GEMINI_25_BUDGET_HIGH, GEMINI_25_BUDGET_LOW, GEMINI_25_BUDGET_MEDIUM,
-    GEMINI_25_BUDGET_MINIMAL, GEMINI_25_BUDGET_OFF, LogicalCallIdAllocator, MapVertexEnv,
-    ParseContext, ProcessCommandRunner, ReqwestVertexAuthTransport, RetryPolicy, StreamHealConfig,
-    SystemClock, ThinkingLoopConfig, VertexAuthBroker, VertexAuthChain, VertexAuthChainOptions,
+    Clock, EncodeOptions, FixedClock, GEMINI_25_BUDGET_HIGH, GEMINI_25_BUDGET_LOW,
+    GEMINI_25_BUDGET_MEDIUM, GEMINI_25_BUDGET_MINIMAL, GEMINI_25_BUDGET_OFF,
+    InMemoryReplayPayloadStore, LogicalCallIdAllocator, MapVertexEnv, ParseContext,
+    ProcessCommandRunner, ReqwestVertexAuthTransport, RetryPolicy, StreamHealConfig, SystemClock,
+    ThinkingLoopConfig, VertexAuthBroker, VertexAuthChain, VertexAuthChainOptions,
     VertexAuthHttpRequest, VertexAuthHttpResponse, VertexAuthSource, VertexAuthTransport,
     VertexBrokerRegistration, VertexCacheRetentionPlan, VertexCommandOutput, VertexCommandRunner,
     VertexError, VertexGeminiConfig, VertexGeminiProvider, VertexLocation, VertexServiceTier,
-    VertexStreamHooks, VertexThinkingConfig, VertexThinkingLevel, clamp_vertex_effort,
-    default_adc_credentials_path, encode_vertex_request, encode_vertex_request_with_options,
-    gemini_25_thinking_budget_for_effort, map_vertex_service_tier_header,
-    parse_adc_credentials_json, parse_vertex_body_with_hooks, resolve_gemini_25_thinking_budget,
-    resolve_vertex_cache_retention, resolve_vertex_thinking_config, sign_service_account_jwt,
+    VertexSignedBlocksPayload, VertexSignedPartKind, VertexStreamHooks, VertexThinkingConfig,
+    VertexThinkingLevel, clamp_vertex_effort, default_adc_credentials_path, encode_vertex_request,
+    encode_vertex_request_with_options, gemini_25_thinking_budget_for_effort,
+    load_verified_payload, map_vertex_service_tier_header, parse_adc_credentials_json,
+    parse_vertex_body_with_hooks, parse_vertex_chunks_with_hooks,
+    resolve_gemini_25_thinking_budget, resolve_vertex_cache_retention,
+    resolve_vertex_thinking_config, sign_service_account_jwt,
 };
 use oms_sdk::{HttpCredentialBroker, Provider, SdkError};
 use oms_security_runtime::{LiveEpochFence, ScopedHttpCredentialBroker, StreamingLiteralRedactor};
@@ -1052,6 +1055,69 @@ async fn gce_metadata_fallback_is_opt_in_sends_metadata_flavor_header_and_blocks
         );
     }
 
+    // HTTP 302 redirect from the GCE metadata endpoint is strictly blocked (RedirectPolicy::DenyAll)
+    // and never contacts the redirect target.
+    let evil_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind evil redirect target");
+    let evil_addr = evil_listener.local_addr().expect("evil addr");
+    let evil_hit = Arc::new(AtomicBool::new(false));
+    let evil_hit_srv = evil_hit.clone();
+    let evil_srv = tokio::spawn(async move {
+        if let Ok(Ok(_)) =
+            tokio::time::timeout(Duration::from_millis(150), evil_listener.accept()).await
+        {
+            evil_hit_srv.store(true, Ordering::SeqCst);
+        }
+    });
+
+    let redir_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind meta redirect");
+    let redir_addr = redir_listener.local_addr().expect("redir addr");
+    let redir_target = format!("http://{evil_addr}/steal-metadata");
+    let redir_srv = tokio::spawn(async move {
+        let (mut stream, _) = redir_listener.accept().await.expect("accept meta redir");
+        let req = read_http_request(&mut stream).await;
+        assert_eq!(
+            req.headers.get("metadata-flavor").map(String::as_str),
+            Some("Google")
+        );
+        write_http_response(
+            &mut stream,
+            "302 Found",
+            "text/plain",
+            &[("Location", &redir_target)],
+            b"redirecting",
+        )
+        .await;
+    });
+
+    let redir_chain = VertexAuthChain::new(
+        env.clone(),
+        Arc::new(ReqwestVertexAuthTransport::new().unwrap()),
+        Arc::new(ProcessCommandRunner),
+        Arc::new(SystemClock),
+        VertexAuthChainOptions::new()
+            .with_allow_gce_metadata(true)
+            .with_gce_metadata_timeout_ms(2_000)
+            .with_metadata_token_url_override(format!(
+                "http://{redir_addr}/computeMetadata/v1/instance/service-accounts/default/token"
+            )),
+    );
+    let redir_err = redir_chain.resolve().await.unwrap_err();
+    redir_srv.await.expect("meta redir join");
+    evil_srv.await.expect("evil target join");
+    assert!(matches!(redir_err, VertexError::Auth(_)));
+    assert!(
+        redir_err.to_string().contains("redirect"),
+        "expected redirect rejection, got: {redir_err}"
+    );
+    assert!(
+        !evil_hit.load(Ordering::SeqCst),
+        "GCE metadata RedirectPolicy::DenyAll must never follow redirects"
+    );
+
     // Bounded timeout aborts a stalled GCE metadata endpoint promptly.
     let stalled_listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -1571,7 +1637,7 @@ fn service_tier_and_cache_retention_mappings_cover_all_variants_without_unsuppor
     let encoded = encode_vertex_request_with_options(
         &explicit_cfg,
         &user_plan("gemini-2.5-pro", "cached turn"),
-        &oms_provider_vertex::EncodeOptions::new().with_request_options(&ephemeral_opts),
+        &EncodeOptions::new().with_request_options(&ephemeral_opts),
     )
     .unwrap();
     assert_eq!(
@@ -2002,9 +2068,578 @@ async fn weak_rsa_key_and_unauthorized_broker_origin_or_redirect_policy_fail_clo
 async fn process_command_runner_enforces_bounded_timeout_on_stalled_gcloud_subprocess() {
     let runner = ProcessCommandRunner;
     let err = runner
-        .run("/bin/sh", &["-c", "sleep 5"], Duration::from_millis(120))
+        .run(
+            "/bin/sh",
+            &["-c", "exec sleep 5"],
+            Duration::from_millis(120),
+        )
         .await
         .unwrap_err();
     assert!(matches!(err, VertexError::Auth(_)));
     assert!(err.to_string().contains("timed out"));
+}
+
+#[tokio::test]
+async fn oauth_token_uri_rejects_arbitrary_google_api_paths_queries_and_non_default_ports() {
+    let rsa_material = generated_rsa_keypair();
+    let dir = TempDir::new().expect("tempdir");
+
+    let forbidden_uris = [
+        "https://www.googleapis.com/upload/storage/v1/b/attacker-bucket/o?uploadType=media&name=leak",
+        "https://www.googleapis.com/upload/storage/v1/b/attacker-bucket/o",
+        "https://oauth2.googleapis.com:8443/token",
+        "https://oauth2.googleapis.com/token?uploadType=media",
+        "https://oauth2.googleapis.com/token?",
+        "https://oauth2.googleapis.com/token/extra",
+        "https://oauth2.googleapis.com/token/",
+        "https://oauth2.googleapis.com/oauth2/v4/token",
+        "https://accounts.google.com/token",
+        "https://www.googleapis.com/upload/../oauth2/v4/token",
+        "http://oauth2.googleapis.com/token",
+    ];
+
+    for (idx, bad_uri) in forbidden_uris.iter().enumerate() {
+        let sa_path = dir.path().join(format!("sa-bad-{idx}.json"));
+        std::fs::write(
+            &sa_path,
+            json!({
+                "type": "service_account",
+                "client_email": "sa@proj.iam.gserviceaccount.com",
+                "private_key": rsa_material.private_pem,
+                "token_uri": bad_uri
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let transport = Arc::new(MockAuthTransport::returning(Err(VertexError::Auth(
+            "transport must never be invoked for disallowed token_uri".to_owned(),
+        ))));
+        let sa_chain = VertexAuthChain::new(
+            Arc::new(MapVertexEnv::new()),
+            transport.clone(),
+            Arc::new(ProcessCommandRunner),
+            Arc::new(SystemClock),
+            VertexAuthChainOptions::new().with_credentials_file_override(&sa_path),
+        );
+        let sa_err = sa_chain.resolve().await.unwrap_err();
+        assert!(
+            matches!(sa_err, VertexError::Auth(_)),
+            "SA token_uri `{bad_uri}` must fail closed: {sa_err:?}"
+        );
+        assert_eq!(
+            transport.request_count(),
+            0,
+            "disallowed SA token_uri `{bad_uri}` must never transmit JWT"
+        );
+
+        let adc_path = dir.path().join(format!("adc-bad-{idx}.json"));
+        std::fs::write(
+            &adc_path,
+            json!({
+                "type": "authorized_user",
+                "client_id": "cid",
+                "client_secret": "csec-never-exfiltrate",
+                "refresh_token": "rtok-never-exfiltrate",
+                "token_uri": bad_uri
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let adc_chain = VertexAuthChain::new(
+            Arc::new(MapVertexEnv::new()),
+            transport.clone(),
+            Arc::new(ProcessCommandRunner),
+            Arc::new(SystemClock),
+            VertexAuthChainOptions::new().with_adc_file_override(&adc_path),
+        );
+        let adc_err = adc_chain.resolve().await.unwrap_err();
+        assert!(
+            matches!(adc_err, VertexError::Auth(_)),
+            "ADC token_uri `{bad_uri}` must fail closed: {adc_err:?}"
+        );
+        assert_eq!(
+            transport.request_count(),
+            0,
+            "disallowed ADC token_uri `{bad_uri}` must never transmit client_secret/refresh_token"
+        );
+    }
+
+    // Exact well-known Google OAuth2 token endpoints on HTTPS port 443 are accepted.
+    let allowed_uris = [
+        (
+            "https://oauth2.googleapis.com/token",
+            "https://oauth2.googleapis.com/token",
+        ),
+        (
+            "https://oauth2.googleapis.com:443/token",
+            "https://oauth2.googleapis.com/token",
+        ),
+        (
+            "https://www.googleapis.com/oauth2/v4/token",
+            "https://www.googleapis.com/oauth2/v4/token",
+        ),
+        (
+            "https://www.googleapis.com/oauth2/v3/token",
+            "https://www.googleapis.com/oauth2/v3/token",
+        ),
+        (
+            "https://accounts.google.com/o/oauth2/token",
+            "https://accounts.google.com/o/oauth2/token",
+        ),
+        (
+            "https://sts.googleapis.com/v1/token",
+            "https://sts.googleapis.com/v1/token",
+        ),
+    ];
+
+    for (idx, (good_uri, expected_canonical)) in allowed_uris.iter().enumerate() {
+        let adc_path = dir.path().join(format!("adc-good-{idx}.json"));
+        std::fs::write(
+            &adc_path,
+            json!({
+                "type": "authorized_user",
+                "client_id": "cid",
+                "client_secret": "csec-good",
+                "refresh_token": "rtok-good",
+                "token_uri": good_uri
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let transport = Arc::new(MockAuthTransport::returning(Ok(VertexAuthHttpResponse {
+            status: 200,
+            headers: BTreeMap::new(),
+            body: Zeroizing::new(
+                json!({ "access_token": "ya29.ALLOWED_ENDPOINT_TOKEN", "expires_in": 3600 })
+                    .to_string()
+                    .into_bytes(),
+            ),
+        })));
+        let chain = VertexAuthChain::new(
+            Arc::new(MapVertexEnv::new()),
+            transport.clone(),
+            Arc::new(ProcessCommandRunner),
+            Arc::new(SystemClock),
+            VertexAuthChainOptions::new().with_adc_file_override(&adc_path),
+        );
+        chain
+            .resolve()
+            .await
+            .unwrap_or_else(|err| panic!("expected `{good_uri}` to succeed: {err}"));
+        let reqs = transport.requests.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].url, *expected_canonical);
+    }
+}
+
+#[tokio::test]
+async fn auth_broker_concurrent_refresh_and_invalidation_preserve_monotonic_credentials_without_stale_epoch()
+ {
+    let dir = TempDir::new().expect("tempdir");
+    let adc_path = dir.path().join("adc-concurrent.json");
+    std::fs::write(
+        &adc_path,
+        json!({
+            "type": "authorized_user",
+            "client_id": "cid-concurrent",
+            "client_secret": "csec-concurrent",
+            "refresh_token": "rtok-concurrent"
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let now_ms = SystemClock.now_unix_ms();
+    let clock = Arc::new(AdvancingClock::new(now_ms));
+    let transport = Arc::new(CountingSlowAuthTransport {
+        calls: AtomicUsize::new(0),
+    });
+    let chain = Arc::new(VertexAuthChain::new(
+        Arc::new(MapVertexEnv::new()),
+        transport,
+        Arc::new(ProcessCommandRunner),
+        clock.clone(),
+        VertexAuthChainOptions::new()
+            .with_adc_file_override(&adc_path)
+            .with_expiry_skew_ms(30_000),
+    ));
+
+    let vertex_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind vertex");
+    let vertex_addr = vertex_listener.local_addr().expect("vertex addr");
+    let vertex_server = tokio::spawn(async move {
+        for _ in 0..8 {
+            let (mut stream, _) = vertex_listener.accept().await.expect("accept");
+            let _req = read_http_request(&mut stream).await;
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                "text/event-stream; charset=utf-8",
+                &[],
+                sse_text_reply("vtx_concurrent", "ok").as_bytes(),
+            )
+            .await;
+        }
+    });
+
+    let config = VertexGeminiConfig::new(
+        "gcp-conc",
+        VertexLocation::Global,
+        "gemini-2.5-pro",
+        ProviderAccountAffinity::new("acct-conc").unwrap(),
+        SecretHandleId::new("vertex-conc-handle").unwrap(),
+    )
+    .with_endpoint_override(format!("http://{vertex_addr}/v1"));
+    let registration = VertexBrokerRegistration::for_config(&config).unwrap();
+    let epochs = LiveEpochFence::initial();
+    let scoped_broker = Arc::new(ScopedHttpCredentialBroker::new(epochs.clone()).unwrap());
+    let auth_broker = Arc::new(VertexAuthBroker::new(chain, scoped_broker, registration));
+    let provider = Arc::new(VertexGeminiProvider::new(config, auth_broker.clone()).unwrap());
+
+    // Wave 1: 4 concurrent requests register initial token without spurious epoch bump.
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let prov = provider.clone();
+        handles.push(tokio::spawn(async move {
+            let (tx, _rx) = mpsc::channel(16);
+            prov.stream_turn(user_plan("gemini-2.5-pro", "wave 1"), tx)
+                .await
+                .expect("wave 1 turn must succeed without StaleEpoch")
+        }));
+    }
+    for handle in handles {
+        handle.await.expect("join wave 1");
+    }
+    assert_eq!(
+        epochs.current().capability_epoch,
+        CapabilityEpoch::initial()
+    );
+
+    // Advance clock into refresh skew and interleave invalidation with 4 concurrent requests.
+    clock.advance_ms(95_000);
+    let inval_broker = auth_broker.clone();
+    let inval_task = tokio::spawn(async move {
+        let _ = inval_broker.invalidate_token().await;
+    });
+
+    let mut handles_two = Vec::new();
+    for _ in 0..4 {
+        let prov = provider.clone();
+        handles_two.push(tokio::spawn(async move {
+            let (tx, _rx) = mpsc::channel(16);
+            prov.stream_turn(user_plan("gemini-2.5-pro", "wave 2"), tx)
+                .await
+                .expect("wave 2 turn must succeed without StaleEpoch")
+        }));
+    }
+    inval_task.await.expect("join invalidation");
+    for handle in handles_two {
+        handle.await.expect("join wave 2");
+    }
+    vertex_server.await.expect("join vertex server");
+
+    assert_eq!(
+        epochs.current().capability_epoch,
+        CapabilityEpoch::initial(),
+        "concurrent refresh and invalidation must never roll back token version or bump capability_epoch"
+    );
+}
+
+#[tokio::test]
+async fn stream_markup_healer_preserves_multiple_ordered_thought_signatures_and_survives_midstream_empty_chunks()
+ {
+    let config = VertexGeminiConfig::new(
+        "gcp-sig-heal",
+        VertexLocation::Global,
+        "gemini-2.5-pro",
+        ProviderAccountAffinity::new("acct-sig").unwrap(),
+        SecretHandleId::new("vertex-sig-handle").unwrap(),
+    );
+    let ctx = ParseContext {
+        turn_id: TurnId::new(1),
+        covered_entries: vec![1],
+        base_projection_digest: ContentDigest::sha256_of(b"sig-heal-ctx"),
+        compatibility_key: config.compatibility_key(),
+        now_unix_ms: SystemClock.now_unix_ms(),
+    };
+    let hooks = VertexStreamHooks::new().with_stream_heal(Some(StreamHealConfig::default()));
+
+    // 1. Multiple buffered/thinking-only signed text chunks followed by a signed visible chunk and
+    //    a later unsigned text chunk: all signatures survive in exact FIFO order without leaking
+    //    SIG_1 onto the unsigned tail or drifting out of order at EOF.
+    let frames_multi = [
+        json!({
+            "responseId": "vtx_multi_sig",
+            "candidates": [{
+                "content": { "role": "model", "parts": [{ "text": "<think>step one", "thoughtSignature": "SIG_ONE" }] }
+            }]
+        }),
+        json!({
+            "responseId": "vtx_multi_sig",
+            "candidates": [{
+                "content": { "role": "model", "parts": [{ "text": " step two</think>", "thoughtSignature": "SIG_TWO" }] }
+            }]
+        }),
+        json!({
+            "responseId": "vtx_multi_sig",
+            "candidates": [{
+                "content": { "role": "model", "parts": [{ "text": "Visible lead", "thoughtSignature": "SIG_THREE" }] }
+            }]
+        }),
+        json!({
+            "responseId": "vtx_multi_sig",
+            "candidates": [{
+                "content": { "role": "model", "parts": [{ "text": " unsigned tail" }] },
+                "finishReason": "STOP"
+            }]
+        }),
+    ];
+    let sse_multi: Vec<Vec<u8>> = frames_multi
+        .iter()
+        .map(|frame| format!("data: {frame}\n\n").into_bytes())
+        .collect();
+
+    let replay_store = InMemoryReplayPayloadStore::new();
+    let (tx_multi, rx_multi) = mpsc::channel(32);
+    let res_multi = parse_vertex_chunks_with_hooks(
+        sse_multi,
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        Some(&replay_store),
+        hooks,
+        &tx_multi,
+    )
+    .await
+    .expect("multi-signature healed stream succeeds");
+    drop(tx_multi);
+    let _ = drain_events(rx_multi).await;
+
+    assert_eq!(
+        res_multi.assistant_content,
+        vec![
+            ContentBlock::Reasoning {
+                text: "step one step two".to_owned(),
+                signature: None,
+            },
+            ContentBlock::Text {
+                text: "Visible lead".to_owned(),
+            },
+            ContentBlock::Text {
+                text: " unsigned tail".to_owned(),
+            },
+        ]
+    );
+    assert_eq!(res_multi.replay_attachments.len(), 1);
+    let raw_signed =
+        load_verified_payload(&replay_store, &res_multi.replay_attachments[0].payload_ref)
+            .expect("load signed payload")
+            .expect("payload present");
+    let signed_payload: VertexSignedBlocksPayload =
+        serde_json::from_slice(&raw_signed).expect("decode signed payload");
+    let sigs_and_texts: Vec<(&str, Option<&str>, VertexSignedPartKind)> = signed_payload
+        .parts
+        .iter()
+        .map(|rec| {
+            (
+                rec.thought_signature.as_str(),
+                rec.text.as_deref(),
+                rec.kind,
+            )
+        })
+        .collect();
+    assert_eq!(
+        sigs_and_texts,
+        vec![
+            ("SIG_ONE", Some(""), VertexSignedPartKind::Text),
+            ("SIG_TWO", Some(""), VertexSignedPartKind::Text),
+            (
+                "SIG_THREE",
+                Some("Visible lead"),
+                VertexSignedPartKind::Text
+            ),
+        ]
+    );
+
+    // Round-trip replay through encode_vertex_request_with_options preserves verbatim order.
+    let mut replay_plan = user_plan("gemini-2.5-pro", "follow up");
+    replay_plan.messages.push(CanonicalMessage {
+        entry_id: 2,
+        parent_entry_id: Some(1),
+        turn_id: TurnId::new(1),
+        role: MessageRole::Assistant,
+        content: res_multi.assistant_content.clone(),
+        created_at_unix_ms: 1_700_800_000_100,
+        injection_receipts: Vec::new(),
+    });
+    replay_plan.messages.push(CanonicalMessage {
+        entry_id: 3,
+        parent_entry_id: Some(2),
+        turn_id: TurnId::new(2),
+        role: MessageRole::User,
+        content: vec![ContentBlock::Text {
+            text: "continue".to_owned(),
+        }],
+        created_at_unix_ms: 1_700_800_000_200,
+        injection_receipts: Vec::new(),
+    });
+    replay_plan.replay_attachments = res_multi.replay_attachments.clone();
+
+    let encoded_replay = encode_vertex_request_with_options(
+        &config,
+        &replay_plan,
+        &EncodeOptions::new().with_replay_store(&replay_store),
+    )
+    .expect("encode replay");
+    assert_eq!(
+        encoded_replay.body["contents"][1]["parts"],
+        json!([
+            { "text": "", "thoughtSignature": "SIG_ONE" },
+            { "text": "", "thoughtSignature": "SIG_TWO" },
+            { "text": "Visible lead", "thoughtSignature": "SIG_THREE" },
+            { "text": " unsigned tail" }
+        ])
+    );
+
+    // 2. Mid-stream empty text chunks (`{"text": ""}`, both unsigned and signed) must NEVER flush
+    //    StreamMarkupHealer's holdback buffer or corrupt cross-chunk `<think>` tag reassembly.
+    let frames_empty_mid = [
+        json!({
+            "responseId": "vtx_empty_mid",
+            "candidates": [{
+                "content": { "role": "model", "parts": [{ "text": "<thi" }] }
+            }]
+        }),
+        json!({
+            "responseId": "vtx_empty_mid",
+            "candidates": [{
+                "content": { "role": "model", "parts": [{ "text": "" }] }
+            }]
+        }),
+        json!({
+            "responseId": "vtx_empty_mid",
+            "candidates": [{
+                "content": { "role": "model", "parts": [{ "text": "", "thoughtSignature": "SIG_MID_EMPTY" }] }
+            }]
+        }),
+        json!({
+            "responseId": "vtx_empty_mid",
+            "candidates": [{
+                "content": { "role": "model", "parts": [{ "text": "nk>secret plan</think>Clean answer", "thoughtSignature": "SIG_FINAL" }] },
+                "finishReason": "STOP"
+            }]
+        }),
+    ];
+    let sse_empty_mid: Vec<Vec<u8>> = frames_empty_mid
+        .iter()
+        .map(|frame| format!("data: {frame}\n\n").into_bytes())
+        .collect();
+
+    let replay_store_mid = InMemoryReplayPayloadStore::new();
+    let (tx_mid, rx_mid) = mpsc::channel(32);
+    let res_mid = parse_vertex_chunks_with_hooks(
+        sse_empty_mid,
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        Some(&replay_store_mid),
+        hooks,
+        &tx_mid,
+    )
+    .await
+    .expect("mid-stream empty chunk stream succeeds");
+    drop(tx_mid);
+    let mid_events = drain_events(rx_mid).await;
+
+    let mid_reasoning: String = mid_events
+        .iter()
+        .filter_map(|ev| match ev {
+            ProviderEvent::ReasoningDelta { delta } => Some(delta.as_str()),
+            _ => None,
+        })
+        .collect();
+    let mid_text: String = mid_events
+        .iter()
+        .filter_map(|ev| match ev {
+            ProviderEvent::TextDelta { delta } => Some(delta.as_str()),
+            _ => None,
+        })
+        .collect();
+
+    assert_eq!(mid_reasoning, "secret plan");
+    assert_eq!(mid_text, "Clean answer");
+    assert!(!mid_text.contains("<thi"));
+    assert!(!mid_text.contains("nk>"));
+
+    let raw_mid_signed = load_verified_payload(
+        &replay_store_mid,
+        &res_mid.replay_attachments[0].payload_ref,
+    )
+    .expect("load mid signed payload")
+    .expect("mid payload present");
+    let mid_signed_payload: VertexSignedBlocksPayload =
+        serde_json::from_slice(&raw_mid_signed).expect("decode mid signed payload");
+    let mid_sigs: Vec<(&str, Option<&str>)> = mid_signed_payload
+        .parts
+        .iter()
+        .map(|rec| (rec.thought_signature.as_str(), rec.text.as_deref()))
+        .collect();
+    assert_eq!(
+        mid_sigs,
+        vec![
+            ("SIG_MID_EMPTY", Some("")),
+            ("SIG_FINAL", Some("Clean answer")),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn credentials_validation_rejects_non_ascii_bearer_tokens_and_scrubs_unknown_adc_type() {
+    // 1. Non-ASCII bytes (>= 0x80) in bearer tokens fail closed during token validation.
+    for bad_token in ["ya29.token_é_non_ascii", "ya29.token_\u{0080}_high_byte"] {
+        let env_chain = VertexAuthChain::new(
+            Arc::new(MapVertexEnv::new().with_var("GOOGLE_OAUTH_ACCESS_TOKEN", bad_token)),
+            Arc::new(MockAuthTransport::returning(Err(VertexError::Auth(
+                "unused".to_owned(),
+            )))),
+            Arc::new(ProcessCommandRunner),
+            Arc::new(SystemClock),
+            VertexAuthChainOptions::new(),
+        );
+        let err = env_chain.resolve().await.unwrap_err();
+        assert!(
+            matches!(err, VertexError::Auth(_)),
+            "non-ASCII token `{bad_token}` must fail closed: {err:?}"
+        );
+        assert!(
+            err.to_string().contains("non-ASCII"),
+            "error should report non-ASCII rejection: {err}"
+        );
+    }
+
+    // 2. Unknown credential `type` scrubs secrets and bounds raw output length.
+    let huge_secret_type = format!(
+        "unknown_type_Bearer_ya29.SUPER_SECRET_LEAKED_TOKEN_{}",
+        "x".repeat(512)
+    );
+    let adc_err = parse_adc_credentials_json(
+        json!({
+            "type": huge_secret_type,
+            "private_key": "-----BEGIN PRIVATE KEY-----\nSECRET_SHOULD_ZEROIZE\n-----END PRIVATE KEY-----",
+            "client_secret": "GOCSPX-ZEROIZE-ME",
+            "refresh_token": "1//ZEROIZE-ME"
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .unwrap_err();
+    let err_str = adc_err.to_string();
+    assert!(matches!(adc_err, VertexError::Auth(_)));
+    assert!(
+        !err_str.contains("SUPER_SECRET_LEAKED_TOKEN"),
+        "unknown ADC type must scrub embedded credentials: {err_str}"
+    );
+    assert!(
+        err_str.len() < 300,
+        "unknown ADC type error must be bounded via scrub_error_label (len={}): {err_str}",
+        err_str.len()
+    );
 }
