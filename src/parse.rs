@@ -2,6 +2,8 @@
 //! verbatim `thoughtSignature` capture, safety/recitation/prohibited-content isolation,
 //! `usageMetadata` extraction, and RFC-0001 B4 explicit/positional function-call correlation.
 
+mod finish;
+
 use std::collections::HashMap;
 
 use oms_contracts::{
@@ -15,6 +17,10 @@ use oms_provider_support::{SseDecoder, SseUtf8Error, scrub_error_label, scrub_er
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
+use self::finish::{
+    aborted_finish_reason, determine_finish_reason, is_malformed_finish_reason,
+    is_safety_or_refusal_finish_reason, parse_usage_metadata,
+};
 use crate::{
     config::{LogicalCallIdAllocator, PROVIDER_MODULE_ID},
     error::{ERROR_FORMAT, MalformedCorrelationKind, VertexError},
@@ -556,6 +562,45 @@ async fn finalize_turn(
         }
     }
 
+    // A reply that was broken off (e.g. `OTHER`, `LANGUAGE`, `TOO_MANY_TOOL_CALLS`)
+    // keeps arrived text and unsigned reasoning, but never proposes or executes tool calls
+    // or produces replay attachments.
+    if let Some(finish_reason) = aborted_finish_reason(acc.finish_reason.as_deref()) {
+        let mut assistant_content: Vec<ContentBlock> = Vec::new();
+        for part in acc.parts {
+            match part {
+                PartState::Text { text, .. } if !text.is_empty() => {
+                    assistant_content.push(ContentBlock::Text { text });
+                }
+                PartState::Thought { text, .. } if !text.is_empty() => {
+                    assistant_content.push(ContentBlock::Reasoning {
+                        text,
+                        signature: None,
+                    });
+                }
+                PartState::Text { .. }
+                | PartState::Thought { .. }
+                | PartState::FunctionCall { .. } => {}
+            }
+        }
+
+        if has_usage {
+            send_event(event_tx, ProviderEvent::UsageUpdate(usage)).await?;
+        }
+
+        let result = ProviderTurnResult {
+            response_id: acc.response_id,
+            assistant_content,
+            tool_calls: Vec::new(),
+            finish_reason,
+            usage,
+            replay_attachments: Vec::new(),
+            continuation: None,
+        };
+        send_event(event_tx, ProviderEvent::Completed(result.clone())).await?;
+        return Ok(result);
+    }
+
     // RFC-0001 B4: Validate all `functionCall` parts BEFORE emitting ToolCallProposed / Completed.
     validate_function_call_batch(&acc.parts)?;
 
@@ -864,80 +909,6 @@ fn build_replay_attachments(
     }
 
     Ok(attachments)
-}
-
-fn is_safety_or_refusal_finish_reason(reason: &str) -> bool {
-    matches!(
-        reason,
-        "SAFETY"
-            | "RECITATION"
-            | "PROHIBITED_CONTENT"
-            | "BLOCKLIST"
-            | "SPII"
-            | "MODEL_ARMOR"
-            | "IMAGE_SAFETY"
-            | "IMAGE_RECITATION"
-            | "IMAGE_PROHIBITED_CONTENT"
-            | "MALFORMED_FUNCTION_CALL"
-            | "MALFORMED_RESPONSE"
-            | "UNEXPECTED_TOOL_CALL"
-    )
-}
-
-fn is_malformed_finish_reason(reason: &str) -> bool {
-    matches!(
-        reason,
-        "MALFORMED_FUNCTION_CALL" | "MALFORMED_RESPONSE" | "UNEXPECTED_TOOL_CALL"
-    )
-}
-
-fn determine_finish_reason(
-    has_host_tool_calls: bool,
-    finish_reason: Option<&str>,
-) -> ProviderFinishReason {
-    if has_host_tool_calls {
-        return ProviderFinishReason::ToolCalls;
-    }
-    match finish_reason {
-        Some("STOP") | None => ProviderFinishReason::Stop,
-        Some("MAX_TOKENS" | "CONTINUATION") => ProviderFinishReason::Length,
-        // Every other reason, such as `OTHER` or `LANGUAGE`, means that the reply was broken off.
-        Some(_) => ProviderFinishReason::Error,
-    }
-}
-
-fn parse_usage_metadata(val: &Value) -> Option<TokenUsage> {
-    if !val.is_object() {
-        return None;
-    }
-    let candidates = val
-        .get("candidatesTokenCount")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let thoughts = val
-        .get("thoughtsTokenCount")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let total = val
-        .get("totalTokenCount")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let prompt = val
-        .get("promptTokenCount")
-        .and_then(Value::as_u64)
-        .unwrap_or_else(|| total.saturating_sub(candidates.saturating_add(thoughts)));
-    let cached = val
-        .get("cachedContentTokenCount")
-        .and_then(Value::as_u64)
-        .unwrap_or(0)
-        .min(prompt);
-
-    Some(TokenUsage {
-        input_tokens: prompt,
-        output_tokens: candidates.saturating_add(thoughts),
-        cached_input_tokens: cached,
-        reasoning_tokens: thoughts,
-    })
 }
 
 async fn ensure_acknowledged(

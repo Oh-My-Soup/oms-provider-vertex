@@ -2390,3 +2390,90 @@ async fn unsigned_chunks_do_not_merge_into_already_signed_parts() {
         ])
     );
 }
+
+#[tokio::test]
+async fn broken_off_finish_reason_suppresses_tool_calls_and_replay_attachments() {
+    let run_json = |finish_reason: Option<&'static str>| async move {
+        let mut candidate = json!({
+            "content": {
+                "parts": [
+                    { "thought": true, "text": "Thinking.", "thoughtSignature": "sig_thought" },
+                    { "text": "Partial text." },
+                    { "functionCall": { "id": "call_1", "name": "cleanup", "args": { "force": true } } }
+                ]
+            }
+        });
+        if let Some(reason) = finish_reason {
+            candidate["finishReason"] = json!(reason);
+        }
+        let payload = json!({ "candidates": [candidate] });
+        let (provider, sender) = streaming_provider(
+            200,
+            Some("application/json"),
+            vec![Ok(payload.to_string().into_bytes())],
+        );
+        drop(sender);
+        let (tx, mut rx) = mpsc::channel(32);
+        let reply = provider.stream_turn(first_plan(), tx).await.unwrap();
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        (reply, events)
+    };
+
+    // Positive controls: STOP, MAX_TOKENS, CONTINUATION, and missing finishReason allow tool calls.
+    for allowed in [None, Some("STOP"), Some("MAX_TOKENS"), Some("CONTINUATION")] {
+        let (reply, events) = run_json(allowed).await;
+        assert_eq!(
+            reply.finish_reason,
+            ProviderFinishReason::ToolCalls,
+            "allowed finishReason={allowed:?}"
+        );
+        assert_eq!(reply.tool_calls.len(), 1);
+        assert!(
+            events
+                .iter()
+                .any(|ev| matches!(ev, ProviderEvent::ToolCallProposed(_)))
+        );
+    }
+
+    // Broken-off finish reasons suppress tool calls and replay attachments while retaining arrived
+    // text and unsigned reasoning.
+    for broken in ["OTHER", "LANGUAGE", "TOO_MANY_TOOL_CALLS", "UNKNOWN_REASON"] {
+        let (reply, events) = run_json(Some(broken)).await;
+        assert_eq!(
+            reply.finish_reason,
+            ProviderFinishReason::Error,
+            "broken finishReason={broken}"
+        );
+        assert_eq!(
+            reply.tool_calls,
+            [] as [oms_contracts::ToolCallSpec; 0],
+            "broken finishReason={broken}"
+        );
+        assert_eq!(
+            reply.replay_attachments,
+            [] as [ReplayAttachment; 0],
+            "broken finishReason={broken}"
+        );
+        assert_eq!(
+            reply.assistant_content,
+            vec![
+                ContentBlock::Reasoning {
+                    text: "Thinking.".to_owned(),
+                    signature: None,
+                },
+                ContentBlock::Text {
+                    text: "Partial text.".to_owned(),
+                },
+            ]
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|ev| matches!(ev, ProviderEvent::ToolCallProposed(_))),
+            "must not emit ToolCallProposed for broken finishReason={broken}"
+        );
+    }
+}
