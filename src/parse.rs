@@ -47,13 +47,13 @@ pub struct ParseContext {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum ExplicitIdField {
+enum ExplicitIdField {
     Omitted,
     Explicit(String),
 }
 
 #[derive(Debug, Clone)]
-pub(super) enum PartState {
+enum PartState {
     Thought {
         text: String,
         thought_signature: Option<String>,
@@ -556,11 +556,16 @@ async fn ingest_part(
                         }
                     }
                 } else {
-                    let mut text_sigs = acc.hooks.drain_pending_text_signatures();
-                    if let Some(sig) = thought_sig {
-                        text_sigs.push(sig);
-                    }
-                    emit_healed_chunk(acc, healed, text_sigs, allow_coalesce, sink).await?;
+                    let earlier_pending_sigs = acc.hooks.drain_pending_text_signatures();
+                    emit_healed_chunk(
+                        acc,
+                        healed,
+                        earlier_pending_sigs,
+                        thought_sig,
+                        allow_coalesce,
+                        sink,
+                    )
+                    .await?;
                 }
             }
             return Ok(());
@@ -649,7 +654,8 @@ fn append_text_part(
 async fn emit_healed_chunk(
     acc: &mut StreamAccumulator,
     healed: StreamHealChunk,
-    mut text_sigs: Vec<String>,
+    earlier_pending_sigs: Vec<String>,
+    attached_sig: Option<String>,
     allow_coalesce: bool,
     sink: &mut EventSink<'_>,
 ) -> Result<(), VertexError> {
@@ -660,15 +666,14 @@ async fn emit_healed_chunk(
         .await?;
         append_thought_part(&mut acc.parts, &healed.thinking_delta, None, true);
     }
+    for earlier_sig in earlier_pending_sigs {
+        append_text_part(&mut acc.parts, "", Some(earlier_sig), true);
+    }
     if healed.text_delta.is_empty() {
-        for sig in text_sigs {
+        if let Some(sig) = attached_sig {
             append_text_part(&mut acc.parts, "", Some(sig), allow_coalesce);
         }
     } else {
-        let attached_sig = text_sigs.pop();
-        for earlier_sig in text_sigs {
-            append_text_part(&mut acc.parts, "", Some(earlier_sig), true);
-        }
         sink.emit(ProviderEvent::TextDelta {
             delta: healed.text_delta.clone(),
         })
@@ -683,13 +688,26 @@ async fn emit_healed_chunk(
     Ok(())
 }
 
+async fn emit_healed_flush(
+    acc: &mut StreamAccumulator,
+    tail: StreamHealChunk,
+    sink: &mut EventSink<'_>,
+) -> Result<(), VertexError> {
+    let mut pending_sigs = acc.hooks.drain_pending_text_signatures();
+    let attached_sig = if tail.text_delta.is_empty() {
+        None
+    } else {
+        pending_sigs.pop()
+    };
+    emit_healed_chunk(acc, tail, pending_sigs, attached_sig, true, sink).await
+}
+
 async fn flush_healer_into_parts(
     acc: &mut StreamAccumulator,
     sink: &mut EventSink<'_>,
 ) -> Result<(), VertexError> {
     if let Some(tail) = acc.hooks.flush_healer()? {
-        let pending_sigs = acc.hooks.drain_pending_text_signatures();
-        emit_healed_chunk(acc, tail, pending_sigs, true, sink).await?;
+        emit_healed_flush(acc, tail, sink).await?;
     }
     Ok(())
 }
@@ -771,8 +789,7 @@ async fn finalize_turn(
 
     // Flush optional StreamMarkupHealer & ThinkingLoopDetector hooks on clean EOF.
     if let Some(tail) = acc.hooks.finish()? {
-        let pending_sigs = acc.hooks.drain_pending_text_signatures();
-        emit_healed_chunk(&mut acc, tail, pending_sigs, true, sink).await?;
+        emit_healed_flush(&mut acc, tail, sink).await?;
     } else {
         for pending_sig in acc.hooks.drain_pending_text_signatures() {
             append_text_part(&mut acc.parts, "", Some(pending_sig), true);

@@ -21,6 +21,7 @@ mod broker;
 mod chain;
 mod credentials;
 mod jwt;
+mod scrub;
 mod transport;
 
 pub use self::{

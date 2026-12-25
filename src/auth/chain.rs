@@ -12,10 +12,11 @@ use std::{
     time::Duration,
 };
 
-use oms_provider_support::{scrub_error_label, scrub_error_message, scrub_raw_body_excerpt};
+use oms_provider_support::scrub_error_label;
 use oms_sdk::{Clock, SystemClock};
 use oms_security_runtime::{
-    MIN_REDACTED_KEY_BYTES, ProtectedSecret, ScopedHttpCredentialBroker, StreamingLiteralRedactor,
+    MAX_PROTECTED_SECRET_BYTES, MIN_REDACTED_KEY_BYTES, ProtectedSecret,
+    ScopedHttpCredentialBroker, StreamingLiteralRedactor,
 };
 use serde::Deserialize;
 use tokio::sync::Mutex;
@@ -30,6 +31,7 @@ use super::{
         validate_bearer_token,
     },
     jwt::{MAX_JWT_LIFETIME_SECS, sign_service_account_jwt},
+    scrub::{form_urlencoded_value, scrub_http_error_body},
     transport::{
         ProcessCommandRunner, ProcessVertexEnv, ReqwestVertexAuthTransport, VertexAuthHttpRequest,
         VertexAuthTransport, VertexCommandRunner, VertexEnv, is_local_or_gce_metadata_host,
@@ -410,7 +412,8 @@ impl VertexAuthChain {
     fn resolve_env_token(&self) -> Result<Option<VertexAccessToken>, VertexError> {
         for &var_name in EXPLICIT_TOKEN_ENV_VARS {
             if let Some(raw) = self.env.get(var_name) {
-                let token = validate_bearer_token(&raw, var_name)?;
+                let raw = Zeroizing::new(raw);
+                let token = validate_bearer_token(raw.as_str(), var_name)?;
                 return Ok(Some(VertexAccessToken::new(
                     token,
                     None,
@@ -469,11 +472,17 @@ impl VertexAuthChain {
 
         // Tier 5: Opt-in GCE metadata server (`169.254.169.254` with `Metadata-Flavor: Google`).
         if self.options.allow_gce_metadata {
-            return self.resolve_gce_metadata_token().await;
-        }
-
-        if let Some(err) = cli_error {
-            return Err(err);
+            return match self.resolve_gce_metadata_token().await {
+                Ok(token) => Ok(token),
+                Err(meta_err) => match cli_error {
+                    Some(cli_err) => Err(VertexError::Auth(format!(
+                        "gcloud CLI fallback failed ({}); GCE metadata fallback also failed ({})",
+                        auth_error_detail(cli_err),
+                        auth_error_detail(meta_err),
+                    ))),
+                    None => Err(meta_err),
+                },
+            };
         }
 
         Err(VertexError::Auth(
@@ -553,6 +562,14 @@ impl VertexAuthChain {
     ) -> Result<VertexAccessToken, VertexError> {
         self.protect_secret("vertex_adc_client_secret", creds.client_secret())?;
         self.protect_secret("vertex_adc_refresh_token", creds.refresh_token())?;
+        self.protect_form_urlencoded_secret(
+            "vertex_adc_client_secret_encoded",
+            creds.client_secret(),
+        )?;
+        self.protect_form_urlencoded_secret(
+            "vertex_adc_refresh_token_encoded",
+            creds.refresh_token(),
+        )?;
 
         let token_url = self.resolve_oauth_token_url(creds.token_uri.as_deref())?;
         let form_body = Zeroizing::new(
@@ -600,7 +617,11 @@ impl VertexAuthChain {
             .await?;
 
         if !output.success {
-            let detail = scrub_error_message(output.stderr.trim());
+            let detail = scrub_http_error_body(
+                output.stderr.trim().as_bytes(),
+                &[],
+                self.secret_redactor.as_ref(),
+            );
             return Err(VertexError::Auth(format!(
                 "`{}` exited with code {:?}: {}",
                 self.options.gcloud_program, output.exit_code, detail
@@ -649,7 +670,7 @@ impl VertexAuthChain {
             )));
         }
         if !(200..300).contains(&resp.status) {
-            let excerpt = scrub_raw_body_excerpt(&resp.body);
+            let excerpt = scrub_http_error_body(&resp.body, &[], self.secret_redactor.as_ref());
             return Err(VertexError::Auth(format!(
                 "GCE metadata token request failed with HTTP {}: {excerpt}",
                 resp.status
@@ -702,12 +723,11 @@ impl VertexAuthChain {
             )));
         }
         if !(200..300).contains(&resp.status) {
-            let mut excerpt = scrub_raw_body_excerpt(&resp.body);
-            for literal in sensitive_literals {
-                if !literal.is_empty() {
-                    excerpt = excerpt.replace(literal, "[REDACTED]");
-                }
-            }
+            let excerpt = scrub_http_error_body(
+                &resp.body,
+                sensitive_literals,
+                self.secret_redactor.as_ref(),
+            );
             return Err(VertexError::Auth(format!(
                 "{op_name} failed with HTTP {}: {excerpt}",
                 resp.status
@@ -832,11 +852,26 @@ impl VertexAuthChain {
                 ))
             })
     }
+
+    fn protect_form_urlencoded_secret(&self, id: &str, raw: &str) -> Result<(), VertexError> {
+        let encoded = form_urlencoded_value(raw);
+        if encoded.as_str() == raw || encoded.len() > MAX_PROTECTED_SECRET_BYTES {
+            return Ok(());
+        }
+        self.protect_secret(id, encoded.as_str())
+    }
 }
 
 struct ParsedOAuthToken {
     access_token: Zeroizing<String>,
     expires_at_unix_ms: Option<u64>,
+}
+
+fn auth_error_detail(err: VertexError) -> String {
+    match err {
+        VertexError::Auth(msg) => msg,
+        other => other.to_string(),
+    }
 }
 
 fn validate_endpoint_url(raw: &str, label: &str) -> Result<Url, VertexError> {

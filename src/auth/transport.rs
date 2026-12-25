@@ -1,7 +1,10 @@
 //! Injectable environment, `RedirectPolicy::DenyAll` HTTP transport, and bounded direct-exec
 //! subprocess runner for [`super::VertexAuthChain`].
 
-use std::{collections::BTreeMap, fmt, net::IpAddr, path::PathBuf, process::Stdio, time::Duration};
+use std::{
+    borrow::Cow, collections::BTreeMap, fmt, net::IpAddr, path::PathBuf, process::Stdio,
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use oms_provider_support::scrub_error_message;
@@ -48,11 +51,25 @@ impl VertexEnv for ProcessVertexEnv {
 }
 
 /// Deterministic in-memory [`VertexEnv`] for isolated testing and custom host wiring.
-#[derive(Debug, Default, Clone)]
+///
+/// Stored environment values are zeroized on drop and redacted in [`fmt::Debug`] (exposing keys
+/// only) so bearer tokens never leak into diagnostics (`CS-54`, `R19`).
+#[derive(Default, Clone)]
 pub struct MapVertexEnv {
-    vars: BTreeMap<String, String>,
+    vars: BTreeMap<String, Zeroizing<String>>,
     home: Option<PathBuf>,
     appdata: Option<PathBuf>,
+}
+
+impl fmt::Debug for MapVertexEnv {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let var_keys: Vec<&str> = self.vars.keys().map(String::as_str).collect();
+        f.debug_struct("MapVertexEnv")
+            .field("var_keys", &var_keys)
+            .field("home", &self.home)
+            .field("appdata", &self.appdata)
+            .finish()
+    }
 }
 
 impl MapVertexEnv {
@@ -65,9 +82,9 @@ impl MapVertexEnv {
         }
     }
 
-    /// Insert an environment variable entry.
+    /// Insert an environment variable entry (stored in [`Zeroizing<String>`]).
     pub fn with_var(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
-        self.vars.insert(key.into(), value.into());
+        self.vars.insert(key.into(), Zeroizing::new(value.into()));
         self
     }
 
@@ -89,7 +106,7 @@ impl VertexEnv for MapVertexEnv {
         self.vars
             .get(key)
             .filter(|val| !val.trim().is_empty())
-            .cloned()
+            .map(|val| val.as_str().to_owned())
     }
 
     fn home_dir(&self) -> Option<PathBuf> {
@@ -361,7 +378,8 @@ pub trait VertexCommandRunner: Send + Sync {
 }
 
 /// Production direct-exec subprocess runner (`tokio::process::Command`) enforcing `Stdio::null()`
-/// stdin, bounded pipe reads, `kill_on_drop(true)`, and explicit kill-and-reap on timeout.
+/// stdin, bounded pipe reads, `kill_on_drop(true)`, explicit kill-and-reap on timeout, and a
+/// Windows `gcloud.cmd` fallback for Google Cloud SDK installations.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ProcessCommandRunner;
 
@@ -377,18 +395,7 @@ impl VertexCommandRunner for ProcessCommandRunner {
         args: &[&str],
         timeout: Duration,
     ) -> Result<VertexCommandOutput, VertexError> {
-        let mut cmd = tokio::process::Command::new(program);
-        cmd.args(args);
-        cmd.stdin(Stdio::null());
-        cmd.stdout(Stdio::piped());
-        cmd.stderr(Stdio::piped());
-        cmd.kill_on_drop(true);
-
-        let mut child = cmd.spawn().map_err(|err| {
-            VertexError::Auth(format!(
-                "failed executing `{program}` for GCP ADC fallback: {err}"
-            ))
-        })?;
+        let (mut child, effective_program) = spawn_direct_command(program, args)?;
 
         let mut stdout_pipe = child.stdout.take();
         let mut stderr_pipe = child.stderr.take();
@@ -415,14 +422,14 @@ impl VertexCommandRunner for ProcessCommandRunner {
                     let _ = child.start_kill();
                     let _ = child.wait().await;
                     return Err(VertexError::Auth(format!(
-                        "failed reading output from `{program}`: {err}"
+                        "failed reading output from `{effective_program}`: {err}"
                     )));
                 }
                 Err(_) => {
                     let _ = child.start_kill();
                     let _ = child.wait().await;
                     return Err(VertexError::Auth(format!(
-                        "`{program}` timed out after {}ms",
+                        "`{effective_program}` timed out after {}ms",
                         timeout.as_millis()
                     )));
                 }
@@ -437,6 +444,64 @@ impl VertexCommandRunner for ProcessCommandRunner {
             stderr,
         })
     }
+}
+
+fn build_direct_command(program: &str, args: &[&str]) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args);
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    cmd.kill_on_drop(true);
+    cmd
+}
+
+fn spawn_direct_command<'a>(
+    program: &'a str,
+    args: &[&str],
+) -> Result<(tokio::process::Child, Cow<'a, str>), VertexError> {
+    match build_direct_command(program, args).spawn() {
+        Ok(child) => Ok((child, Cow::Borrowed(program))),
+        Err(primary_err) => {
+            #[cfg(windows)]
+            if should_try_windows_gcloud_fallback(&primary_err) {
+                if let Some(fallback_program) = windows_gcloud_fallback_program(program) {
+                    return match build_direct_command(&fallback_program, args).spawn() {
+                        Ok(child) => Ok((child, Cow::Owned(fallback_program))),
+                        Err(fallback_err) => Err(VertexError::Auth(format!(
+                            "failed executing `{program}` ({primary_err}) or Windows fallback `{fallback_program}` ({fallback_err}) for GCP ADC fallback"
+                        ))),
+                    };
+                }
+            }
+            Err(VertexError::Auth(format!(
+                "failed executing `{program}` for GCP ADC fallback: {primary_err}"
+            )))
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+fn windows_gcloud_fallback_program(program: &str) -> Option<String> {
+    if program.eq_ignore_ascii_case("gcloud") {
+        return Some("gcloud.cmd".to_owned());
+    }
+    let path = std::path::Path::new(program);
+    let file_name = path.file_name()?.to_str()?;
+    if file_name.eq_ignore_ascii_case("gcloud") {
+        return Some(path.with_extension("cmd").to_string_lossy().into_owned());
+    }
+    None
+}
+
+#[cfg(any(windows, test))]
+fn should_try_windows_gcloud_fallback(err: &std::io::Error) -> bool {
+    // 193 is Windows ERROR_BAD_EXE_FORMAT when CreateProcessW encounters the extensionless
+    // POSIX `gcloud` shell script alongside `gcloud.cmd` in Google Cloud SDK bin directories.
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+    ) || err.raw_os_error() == Some(193)
 }
 
 async fn read_bounded_pipe(
@@ -455,4 +520,45 @@ async fn read_bounded_pipe(
         )));
     }
     Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{should_try_windows_gcloud_fallback, windows_gcloud_fallback_program};
+
+    #[test]
+    fn windows_gcloud_fallback_resolves_cmd_entrypoint_and_triggers_on_expected_spawn_errors() {
+        assert_eq!(
+            windows_gcloud_fallback_program("gcloud").as_deref(),
+            Some("gcloud.cmd")
+        );
+        assert_eq!(
+            windows_gcloud_fallback_program("GCLOUD").as_deref(),
+            Some("gcloud.cmd")
+        );
+        assert_eq!(
+            windows_gcloud_fallback_program("/opt/google-cloud-sdk/bin/gcloud").as_deref(),
+            Some("/opt/google-cloud-sdk/bin/gcloud.cmd")
+        );
+        assert_eq!(windows_gcloud_fallback_program("gcloud.cmd"), None);
+        assert_eq!(windows_gcloud_fallback_program("gcloud.exe"), None);
+        assert_eq!(windows_gcloud_fallback_program("/bin/sh"), None);
+        assert_eq!(windows_gcloud_fallback_program(""), None);
+
+        assert!(should_try_windows_gcloud_fallback(&std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "not found",
+        )));
+        assert!(should_try_windows_gcloud_fallback(&std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "permission denied",
+        )));
+        assert!(should_try_windows_gcloud_fallback(
+            &std::io::Error::from_raw_os_error(193)
+        ));
+        assert!(!should_try_windows_gcloud_fallback(&std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "timed out",
+        )));
+    }
 }
