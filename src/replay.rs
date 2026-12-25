@@ -20,19 +20,38 @@ pub enum VertexSignedPartKind {
     FunctionCall,
 }
 
+/// One verbatim wire piece of a streamed `Thought` or `Text` block, with the signature it
+/// arrived with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VertexSignedSegment {
+    /// Exact text of this wire part (may be empty `""`, e.g. a trailing signed carrier chunk).
+    pub text: String,
+    /// Exact immutable `thoughtSignature` bytes that arrived on this piece, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thought_signature: Option<String>,
+}
+
 /// Single verbatim `thoughtSignature` record captured from a Vertex Gemini model turn.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VertexSignedPartRecord {
-    /// Position among the parts of the model turn that are sent back: signed parts, and text and
-    /// calls without a signature.
+    /// Position among the logical items of the model turn that are sent back: signed items, and
+    /// text and calls without a signature.
     pub part_index: usize,
     /// Part kind (`thought`, `text`, or `function_call`).
     pub kind: VertexSignedPartKind,
     /// Exact immutable `thoughtSignature` bytes (never reformatted, trimmed, or moved).
+    /// When `segments` is non-empty, each segment carries its own optional signature and this
+    /// field holds the first signature in the block.
     pub thought_signature: String,
     /// Exact text associated with a `Thought` or `Text` part (may be empty `""`).
+    /// When `segments` is non-empty, this equals the concatenation of all segment texts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// Per-piece split of a streamed `Thought` or `Text` block when signed and unsigned pieces
+    /// (or multiple signed pieces) arrived across chunks. Empty when the whole part carries
+    /// `thought_signature` as a single wire part.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub segments: Vec<VertexSignedSegment>,
     /// Tool name when `kind == FunctionCall`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_name: Option<String>,
