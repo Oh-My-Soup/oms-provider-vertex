@@ -25,10 +25,11 @@ use oms_provider_support::MAX_SSE_BODY_BYTES;
 use oms_provider_vertex::{
     EncodeOptions, FixedClock, GOOGLE_VERTEX_API_FAMILY, InMemoryContributionResolver,
     InMemoryReplayPayloadStore, LogicalCallIdAllocator, MalformedCorrelationKind, PROVIDER_ID,
-    PROVIDER_MODULE_ID, ParseContext, ReplayPayloadStore, VertexError, VertexGeminiConfig,
-    VertexGeminiProvider, VertexLocation, VertexSafetySetting, VertexServiceTier,
-    VertexThinkingConfig, VertexThinkingLevel, encode_vertex_request_with_options, is_sse_response,
-    parse_vertex_chunks, resolve_vertex_endpoint,
+    PROVIDER_MODULE_ID, ParseContext, ReplayPayloadStore, RetryPolicy, VertexError,
+    VertexGeminiConfig, VertexGeminiProvider, VertexLocation, VertexSafetySetting,
+    VertexServiceTier, VertexThinkingConfig, VertexThinkingLevel,
+    encode_vertex_request_with_options, is_sse_response, parse_vertex_chunks,
+    resolve_vertex_endpoint,
 };
 use oms_sdk::{HttpBrokerStreamResponse, HttpCredentialBroker, Provider, SdkError};
 use oms_security_runtime::{
@@ -154,7 +155,8 @@ fn build_scoped_broker(
 
     let broker = ScopedHttpCredentialBroker::new(LiveEpochFence::initial())
         .expect("broker")
-        .with_redactor(redactor);
+        .with_redactor(redactor)
+        .expect("redactor");
     broker
         .register_secret(entry.clone())
         .expect("register secret");
@@ -298,6 +300,8 @@ async fn test_upstream_error_text_is_scrubbed_and_bounded() {
             provider_code: Some("UNAUTHENTICATED".to_owned()),
             body_excerpt: "Invalid token [REDACTED], key [REDACTED], Bearer [REDACTED]. Sign in."
                 .to_owned(),
+            retryable: false,
+            retry_after: None,
         }
     );
 
@@ -314,6 +318,8 @@ async fn test_upstream_error_text_is_scrubbed_and_bounded() {
             status: 403,
             provider_code: None,
             body_excerpt: "x-goog-api-key: [REDACTED] and api_key=[REDACTED]&mode=fast".to_owned(),
+            retryable: false,
+            retry_after: None,
         }
     );
 
@@ -344,12 +350,18 @@ async fn test_upstream_error_text_is_scrubbed_and_bounded() {
     let (result, _) =
         run_turn_against("200 OK", "text/event-stream", format!("data: {chunk}\n\n")).await;
     let err = result.unwrap_err();
-    let VertexError::ProviderResponseFailed { code, message } = err else {
+    let VertexError::ProviderResponseFailed {
+        code,
+        message,
+        retry_after,
+    } = err
+    else {
         panic!("expected ProviderResponseFailed, got {err:?}");
     };
     assert_eq!(code.as_deref(), Some("INTERNAL [REDACTED]"));
     assert!(message.starts_with("bad token [REDACTED] y"), "{message}");
     assert!(message.len() <= 515);
+    assert_eq!(retry_after, None);
 
     // Prompt block text.
     let chunk = json!({ "promptFeedback": {
@@ -543,6 +555,29 @@ fn test_1_regional_vs_global_endpoint_builder_and_r19_injection_rejection() {
             ),
             "expected InvalidConfig for endpoint_override `{bad_override}`"
         );
+    }
+
+    // An invalid segment can contain a key, so the error does not repeat it.
+    let set_segment: [fn(&mut VertexGeminiConfig, String); 5] = [
+        |cfg, value| cfg.project_id = value,
+        |cfg, value| cfg.location = VertexLocation::Regional(value),
+        |cfg, value| cfg.publisher = value,
+        |cfg, value| cfg.model = value,
+        |cfg, value| cfg.api_version = value,
+    ];
+    for set in set_segment {
+        for value in [
+            "a?key=hidden",
+            "a key=hidden",
+            "a=hidden",
+            ".a-hidden",
+            "-hidden=",
+        ] {
+            let mut bad = cfg_global.clone();
+            set(&mut bad, value.to_owned());
+            let error = resolve_vertex_endpoint(&bad, None).unwrap_err().to_string();
+            assert!(!error.contains("hidden"), "{error}");
+        }
     }
 
     // 8. Reject AllowListedOrigins redirect policy per B5.
@@ -778,11 +813,13 @@ async fn test_2_live_http_oauth_bearer_quota_project_and_thought_signature_repla
             req.headers.get("x-goog-user-project").map(String::as_str),
             Some("gcp-billing-quota-proj")
         );
+        // Priority pay-as-you-go is only supported on global/us/eu endpoints, so single-region
+        // `us-central1` omits `x-vertex-ai-llm-shared-request-type`.
         assert_eq!(
             req.headers
                 .get("x-vertex-ai-llm-shared-request-type")
                 .map(String::as_str),
-            Some("priority")
+            None
         );
     }
 
@@ -1615,9 +1652,12 @@ fn streaming_provider(
     let broker = StreamingBroker {
         response: Mutex::new(Some(response)),
     };
-    let provider = VertexGeminiProvider::new(stream_config(), Arc::new(broker))
-        .unwrap()
-        .with_clock(Arc::new(FixedClock::new(1_700_000_000_000)));
+    let provider = VertexGeminiProvider::new(
+        stream_config().with_retry_policy(RetryPolicy::no_retry()),
+        Arc::new(broker),
+    )
+    .unwrap()
+    .with_clock(Arc::new(FixedClock::new(1_700_000_000_000)));
     (provider, sender)
 }
 
@@ -1913,6 +1953,8 @@ async fn json_and_error_bodies_are_read_to_the_end() {
                 status: 503,
                 provider_code: Some("UNAVAILABLE".to_owned()),
                 body_excerpt: "Try again".to_owned(),
+                retryable: true,
+                retry_after: None,
             }),
             "split at {split}"
         );

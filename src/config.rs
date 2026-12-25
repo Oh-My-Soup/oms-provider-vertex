@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use oms_contracts::{
     ProviderAccountAffinity, RedirectPolicy, ReplayCompatibilityKey, SecretHandleId,
 };
-pub use oms_provider_support::LogicalCallIdAllocator;
+pub use oms_provider_support::{LogicalCallIdAllocator, RetryPolicy};
 pub use oms_sdk::{
     AtomicEpochProvider, Clock, EpochProvider, EpochSnapshot, FixedClock, StaticEpochProvider,
     SystemClock,
@@ -88,6 +88,17 @@ impl VertexLocation {
         } else {
             Ok(format!("{loc}-aiplatform.googleapis.com"))
         }
+    }
+
+    /// Returns `true` when this location supports Vertex AI Flex pay-as-you-go (`global` only).
+    pub const fn supports_flex_tier(&self) -> bool {
+        matches!(self, Self::Global)
+    }
+
+    /// Returns `true` when this location supports Vertex AI Priority pay-as-you-go
+    /// (`global`, `us`, or `eu` endpoints only).
+    pub fn supports_priority_tier(&self) -> bool {
+        matches!(self.as_str(), "global" | "us" | "eu")
     }
 }
 
@@ -178,12 +189,24 @@ impl VertexSafetySetting {
     }
 }
 
-/// Vertex AI shared-request service tier header control (matching upstream `google-vertex.ts`).
+/// Vertex AI shared-request service tier header control (`x-vertex-ai-llm-shared-request-type`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VertexServiceTier {
     Standard,
     Priority,
+    Flex,
+}
+
+impl VertexServiceTier {
+    /// Wire value for `x-vertex-ai-llm-shared-request-type`, or `None` for standard pay-as-you-go.
+    pub const fn as_wire_str(self) -> Option<&'static str> {
+        match self {
+            Self::Standard => None,
+            Self::Priority => Some("priority"),
+            Self::Flex => Some("flex"),
+        }
+    }
 }
 
 /// Configuration for [`crate::VertexGeminiProvider`].
@@ -236,7 +259,9 @@ pub struct VertexGeminiConfig {
     /// Optional caller-owned Vertex context-cache resource name (`cachedContent`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cached_content: Option<String>,
-    /// Optional Vertex request priority header control (`X-Vertex-AI-LLM-Shared-Request-Type: priority`).
+    /// Optional Vertex request service tier header control (`x-vertex-ai-llm-shared-request-type`).
+    /// `Flex` is sent only on [`VertexLocation::Global`] for Flex-supported models with request
+    /// bodies up to 20 MB; `Priority` is sent only on `global`, `us`, or `eu` locations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_tier: Option<VertexServiceTier>,
     /// Redirect reauthorization policy passed to [`oms_sdk::HttpCredentialBroker`].
@@ -249,6 +274,9 @@ pub struct VertexGeminiConfig {
     /// Whether to target `:streamGenerateContent?alt=sse` (`true`) or `:generateContent` (`false`).
     #[serde(default = "default_true")]
     pub stream: bool,
+    /// Bounded pre-delta transient HTTP and empty-completion retry policy (`R9`, `R13`).
+    #[serde(default)]
+    pub retry_policy: RetryPolicy,
 }
 
 fn default_publisher() -> String {
@@ -299,6 +327,7 @@ impl VertexGeminiConfig {
             redirect_policy: RedirectPolicy::DenyAll,
             timeout_ms: DEFAULT_TIMEOUT_MS,
             stream: true,
+            retry_policy: RetryPolicy::default(),
         }
     }
 
@@ -384,6 +413,12 @@ impl VertexGeminiConfig {
 
     pub fn with_stream(mut self, stream: bool) -> Self {
         self.stream = stream;
+        self
+    }
+
+    /// Override the bounded pre-delta transient HTTP and empty-completion [`RetryPolicy`].
+    pub const fn with_retry_policy(mut self, retry_policy: RetryPolicy) -> Self {
+        self.retry_policy = retry_policy;
         self
     }
 
@@ -481,6 +516,8 @@ pub fn model_family(model: &str) -> String {
         .to_owned()
 }
 
+// The errors of these checks name the field but not its value, because the value can contain a key.
+
 /// Strictly validate a Vertex `project_id` path segment fail-closed (RFC-0001 R19).
 ///
 /// Rejects empty values, path traversal (`..`), `/`, `\`, `?`, `#`, `&`, `%`, `@`,
@@ -492,23 +529,23 @@ pub fn validate_project_id(raw: &str) -> Result<&str, VertexError> {
         ));
     }
     if raw.chars().any(char::is_whitespace) {
-        return Err(VertexError::InvalidConfig(format!(
-            "project_id `{raw}` must not contain whitespace"
-        )));
+        return Err(VertexError::InvalidConfig(
+            "project_id must not contain whitespace".to_owned(),
+        ));
     }
     reject_forbidden_segment_patterns("project_id", raw)?;
     if !raw
         .bytes()
         .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':'))
     {
-        return Err(VertexError::InvalidConfig(format!(
-            "project_id `{raw}` contains invalid characters"
-        )));
+        return Err(VertexError::InvalidConfig(
+            "project_id contains invalid characters".to_owned(),
+        ));
     }
     if raw.starts_with('.') || raw.ends_with('.') {
-        return Err(VertexError::InvalidConfig(format!(
-            "project_id `{raw}` must not start or end with '.'"
-        )));
+        return Err(VertexError::InvalidConfig(
+            "project_id must not start or end with '.'".to_owned(),
+        ));
     }
     Ok(raw)
 }
@@ -521,23 +558,23 @@ pub fn validate_location_str(raw: &str) -> Result<&str, VertexError> {
         ));
     }
     if raw.chars().any(char::is_whitespace) {
-        return Err(VertexError::InvalidConfig(format!(
-            "location `{raw}` must not contain whitespace"
-        )));
+        return Err(VertexError::InvalidConfig(
+            "location must not contain whitespace".to_owned(),
+        ));
     }
     reject_forbidden_segment_patterns("location", raw)?;
     if !raw
         .bytes()
         .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
     {
-        return Err(VertexError::InvalidConfig(format!(
-            "location `{raw}` may only contain lowercase ASCII letters, digits, and '-'"
-        )));
+        return Err(VertexError::InvalidConfig(
+            "location may only contain lowercase ASCII letters, digits, and '-'".to_owned(),
+        ));
     }
     if raw.starts_with('-') || raw.ends_with('-') {
-        return Err(VertexError::InvalidConfig(format!(
-            "location `{raw}` must not start or end with '-'"
-        )));
+        return Err(VertexError::InvalidConfig(
+            "location must not start or end with '-'".to_owned(),
+        ));
     }
     Ok(raw)
 }
@@ -550,18 +587,18 @@ pub fn validate_publisher(raw: &str) -> Result<&str, VertexError> {
         ));
     }
     if raw.chars().any(char::is_whitespace) {
-        return Err(VertexError::InvalidConfig(format!(
-            "publisher `{raw}` must not contain whitespace"
-        )));
+        return Err(VertexError::InvalidConfig(
+            "publisher must not contain whitespace".to_owned(),
+        ));
     }
     reject_forbidden_segment_patterns("publisher", raw)?;
     if !raw
         .bytes()
         .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
     {
-        return Err(VertexError::InvalidConfig(format!(
-            "publisher `{raw}` contains invalid characters"
-        )));
+        return Err(VertexError::InvalidConfig(
+            "publisher contains invalid characters".to_owned(),
+        ));
     }
     Ok(raw)
 }
@@ -577,23 +614,23 @@ pub fn validate_model_id(raw: &str) -> Result<&str, VertexError> {
         ));
     }
     if raw.chars().any(char::is_whitespace) {
-        return Err(VertexError::InvalidConfig(format!(
-            "model_id `{raw}` must not contain whitespace"
-        )));
+        return Err(VertexError::InvalidConfig(
+            "model_id must not contain whitespace".to_owned(),
+        ));
     }
     reject_forbidden_segment_patterns("model_id", raw)?;
     if raw.starts_with('.') || raw.ends_with('.') {
-        return Err(VertexError::InvalidConfig(format!(
-            "model_id `{raw}` must not start or end with '.'"
-        )));
+        return Err(VertexError::InvalidConfig(
+            "model_id must not start or end with '.'".to_owned(),
+        ));
     }
     if !raw
         .bytes()
         .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'@'))
     {
-        return Err(VertexError::InvalidConfig(format!(
-            "model_id `{raw}` contains invalid characters"
-        )));
+        return Err(VertexError::InvalidConfig(
+            "model_id contains invalid characters".to_owned(),
+        ));
     }
     Ok(raw)
 }
@@ -605,9 +642,9 @@ fn validate_api_version(raw: &str) -> Result<&str, VertexError> {
         ));
     }
     if !raw.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
-        return Err(VertexError::InvalidConfig(format!(
-            "api_version `{raw}` must be alphanumeric (e.g. `v1` or `v1beta1`)"
-        )));
+        return Err(VertexError::InvalidConfig(
+            "api_version must be alphanumeric (e.g. `v1` or `v1beta1`)".to_owned(),
+        ));
     }
     Ok(raw)
 }
@@ -625,7 +662,7 @@ fn reject_forbidden_segment_patterns(field: &str, raw: &str) -> Result<(), Verte
         || lower.contains("key=")
     {
         return Err(VertexError::InvalidConfig(format!(
-            "{field} `{raw}` contains forbidden path/query/traversal characters"
+            "{field} contains forbidden path/query/traversal characters"
         )));
     }
     Ok(())
