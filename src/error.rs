@@ -5,7 +5,7 @@ use std::{fmt, time::Duration};
 use oms_contracts::{ContractError, LogicalCallId};
 use oms_provider_support::{
     ErrorCodeField, ImageEncodeError, JsonErrorFormat, LogicalCallIdsExhausted,
-    ReplayDigestMismatch, UnresolvedContribution,
+    ReplayDigestMismatch, ThinkingLoopDetection, ThinkingLoopKind, UnresolvedContribution,
 };
 use oms_sdk::SdkError;
 use thiserror::Error;
@@ -60,6 +60,19 @@ pub enum VertexError {
     /// or forbidden redirect policy (RFC-0001 R19, B5).
     #[error("invalid Google Vertex AI provider config: {0}")]
     InvalidConfig(String),
+
+    /// Native GCP authentication chain, JWT signing, ADC parsing, or `OAuth2` exchange failure
+    /// (secret-redacted per RFC-0001 R19).
+    #[error("Google Vertex AI authentication error: {0}")]
+    Auth(String),
+
+    /// Runaway degenerate reasoning loop detected by [`oms_provider_support::ThinkingLoopDetector`]
+    /// during streaming.
+    #[error("Google Vertex AI reasoning loop detected ({kind}): {detection}")]
+    ThinkingLoopDetected {
+        detection: ThinkingLoopDetection,
+        kind: ThinkingLoopKind,
+    },
 
     /// HTTP credential broker returned a non-2xx status code.
     #[error("Google Vertex AI HTTP error {status} (code={provider_code:?}): {body_excerpt}")]
@@ -117,6 +130,11 @@ impl VertexError {
     pub const fn is_malformed_native_correlation(&self) -> bool {
         matches!(self, Self::MalformedNativeCorrelation { .. })
     }
+
+    /// Returns `true` if this error was raised by [`oms_provider_support::ThinkingLoopDetector`].
+    pub const fn is_thinking_loop(&self) -> bool {
+        matches!(self, Self::ThinkingLoopDetected { .. })
+    }
 }
 
 impl From<LogicalCallIdsExhausted> for VertexError {
@@ -137,6 +155,7 @@ impl From<VertexError> for SdkError {
             VertexError::Broker(sdk_err) => sdk_err,
             VertexError::Contract(contract_err) => Self::Contract(contract_err),
             VertexError::InvalidConfig(msg) => Self::InvalidArgument(msg),
+            VertexError::Auth(msg) => Self::CapabilityDenied(msg),
             VertexError::HttpStatus {
                 status,
                 retryable,
@@ -184,6 +203,7 @@ impl From<VertexError> for SdkError {
             }
             VertexError::MalformedNativeCorrelation { .. }
             | VertexError::IdOverflow(_)
+            | VertexError::ThinkingLoopDetected { .. }
             | VertexError::MalformedResponse(_)
             | VertexError::ReplayIntegrityError(_)
             | VertexError::UnresolvedContribution(_)

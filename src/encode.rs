@@ -53,6 +53,7 @@ use crate::{
         VertexSignedBlocksPayload, VertexSignedPartKind, VertexSignedPartRecord,
         VertexSignedSegment, load_verified_payload,
     },
+    thinking::resolve_vertex_cache_retention,
 };
 
 /// Options controlling Vertex request encoding (contribution lookup, verbatim replay store,
@@ -457,7 +458,7 @@ pub fn encode_vertex_request_with_options(
         );
     }
 
-    if let Some(gen_cfg) = build_generation_config(config, options.request_options)? {
+    if let Some(gen_cfg) = build_generation_config(config, model, options.request_options)? {
         body.insert("generationConfig".to_owned(), gen_cfg);
     }
 
@@ -492,10 +493,9 @@ pub fn encode_vertex_request_with_options(
         body.insert("labels".to_owned(), Value::Object(labels_obj));
     }
 
-    if let Some(ref cached) = config.cached_content {
-        if !cached.trim().is_empty() {
-            body.insert("cachedContent".to_owned(), Value::String(cached.clone()));
-        }
+    let cache_plan = resolve_vertex_cache_retention(config, options.request_options);
+    if let Some(cached) = cache_plan.cached_content_resource() {
+        body.insert("cachedContent".to_owned(), Value::String(cached.to_owned()));
     }
 
     let body_val = Value::Object(body);

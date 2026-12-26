@@ -9,22 +9,32 @@ description = "Google Vertex AI Gemini provider for OMS"
 
 [dependencies]
 oms-contracts = { path = "../oms-contracts/crates/oms-contracts" }
+oms-platform-user = { path = "../oms-platform/crates/oms-platform-user" }
 oms-provider-support = { path = "../oms-contracts/crates/oms-provider-support" }
 oms-sdk = { path = "../oms-contracts/crates/oms-sdk" }
+oms-security-runtime = { path = "../oms-engine/crates/oms-security-runtime" }
 async-trait = "0.1"
+base64 = "0.22"
+pkcs8 = { version = "0.10", features = ["pem"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+rsa = { version = "0.9", features = ["sha2"] }
 semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = { version = "0.10", features = ["oid"] }
 thiserror = "2"
-tokio = { version = "1", features = ["sync"] }
+tokio = { version = "1", features = ["io-util", "process", "sync", "time"] }
 url = "2"
+zeroize = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
-oms-security-runtime = { path = "../oms-engine/crates/oms-security-runtime" }
+rand = "0.8"
+tempfile = "3"
 tokio = { version = "1", features = [
     "io-util",
     "macros",
     "net",
+    "process",
     "rt",
     "rt-multi-thread",
     "sync",

@@ -13,12 +13,12 @@ slot = "provider"
 version_range = "^0.1.0"
 protocol_range = "^0.1.0"
 negotiated_features = [
-    "streaming_sse",
     "json_fallback",
     "parallel_tool_calls",
-    "thought_signature_replay",
-    "safety_isolation",
     "positional_function_correlation",
+    "safety_isolation",
+    "streaming_sse",
+    "thought_signature_replay",
     "vertex_regional_routing",
 ]
 

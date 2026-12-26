@@ -41,11 +41,23 @@
 //!   and [`oms_contracts::ServiceTier`] onto `x-vertex-ai-llm-shared-request-type` (`priority` on
 //!   `global`/`us`/`eu` locations; `flex` on `VertexLocation::Global` for Flex-supported models
 //!   with request bodies up to 20 MB).
+//! - **Zero-SDK Native GCP Auth Chain (`auth.rs`)**: Resolves GCP `OAuth2`
+//!   bearer tokens across a 5-tier precedence chain (`GOOGLE_OAUTH_ACCESS_TOKEN`,
+//!   `GOOGLE_APPLICATION_CREDENTIALS` pure-Rust RS256 JWT exchange with `rsa`/`pkcs8`/`sha2`,
+//!   user ADC refresh-token exchange, opt-in bounded `gcloud` CLI fallback, and opt-in bounded
+//!   GCE metadata server) and registers tokens strictly via
+//!   [`oms_security_runtime::ScopedHttpCredentialBroker`] with `RedirectPolicy::DenyAll`,
+//!   redacted `Debug`/`Display`, and automatic zeroization on drop (`R19`).
+//! - **Gemini 2.5 `thinkingBudget`, Service Tiers & Optional Stream Hooks (`thinking.rs`,
+//!   `parse.rs`)**: Maps effort-clamped Gemini 2.5 integer `thinkingBudget` (`off: 0`), Gemini 3+
+//!   `thinkingLevel`, `ServiceTier`, `CacheRetention`, and optional `ThinkingLoopDetector` +
+//!   `StreamMarkupHealer` stream hooks.
 //! - **UTF-8-Safe Chunked SSE Parsing**: Incrementally buffers raw bytes across network
 //!   chunk boundaries so multi-byte UTF-8 characters split across frames decode losslessly.
 
 #![forbid(unsafe_code)]
 
+pub mod auth;
 pub mod config;
 pub mod encode;
 pub mod error;
@@ -53,7 +65,22 @@ pub mod model_rules;
 pub mod parse;
 pub mod provider;
 pub mod replay;
+pub mod thinking;
 
+pub use auth::{
+    AdcCredentials, AuthorizedUserCredentials, DEFAULT_AUTH_EXPIRY_SKEW_MS,
+    DEFAULT_CLOUD_PLATFORM_SCOPE, DEFAULT_GCE_METADATA_TIMEOUT_MS, DEFAULT_GCE_METADATA_TOKEN_URL,
+    DEFAULT_GCLOUD_TIMEOUT_MS, DEFAULT_GCLOUD_TOKEN_TTL_MS, DEFAULT_OAUTH_TIMEOUT_MS,
+    DEFAULT_OAUTH_TOKEN_URL, HARD_MAX_EXPIRY_SKEW_MS, HARD_MAX_GCE_METADATA_TIMEOUT_MS,
+    HARD_MAX_GCLOUD_TIMEOUT_MS, HARD_MAX_OAUTH_TIMEOUT_MS, MAX_ADC_FILE_BYTES,
+    MAX_AUTH_RESPONSE_BYTES, MAX_BEARER_TOKEN_BYTES, MAX_COMMAND_OUTPUT_BYTES,
+    MAX_JWT_LIFETIME_SECS, MIN_RSA_KEY_BITS, MapVertexEnv, ProcessCommandRunner, ProcessVertexEnv,
+    ReqwestVertexAuthTransport, ServiceAccountCredentials, SignedJwtAssertion, VertexAccessToken,
+    VertexAuthBroker, VertexAuthChain, VertexAuthChainOptions, VertexAuthHttpRequest,
+    VertexAuthHttpResponse, VertexAuthSource, VertexAuthTransport, VertexBrokerRegistration,
+    VertexCommandOutput, VertexCommandRunner, VertexEnv, VertexTokenMetadata,
+    default_adc_credentials_path, parse_adc_credentials_json, sign_service_account_jwt,
+};
 pub use config::{
     AtomicEpochProvider, Clock, DEFAULT_COMPAT_CLASS, DEFAULT_ENCODING_REV, DEFAULT_TIMEOUT_MS,
     DEFAULT_VERTEX_API_VERSION, DEFAULT_VERTEX_PUBLISHER, EpochProvider, EpochSnapshot, FixedClock,
@@ -77,15 +104,27 @@ pub use model_rules::{
     MODEL_RULES, VertexModelCapabilities, model_capabilities, model_supports_flex_tier,
     model_supports_function_response_parts,
 };
-pub use oms_contracts::ProviderEvent as ProviderStreamEvent;
+pub use oms_contracts::{EffortPolicy, ProviderEvent as ProviderStreamEvent, ThinkingEffort};
+pub use oms_provider_support::{
+    DsmlHealMode, StreamHealConfig, ThinkingLoopConfig, ThinkingLoopDetection, ThinkingLoopKind,
+};
 pub use oms_sdk::Provider as ModelProvider;
 pub use parse::{
-    ParseContext, VertexSseParser, is_sse_response, parse_vertex_body, parse_vertex_chunks,
-    parse_vertex_stream,
+    ParseContext, VertexSseParser, VertexStreamHooks, is_sse_response, parse_vertex_body,
+    parse_vertex_body_with_hooks, parse_vertex_chunks, parse_vertex_chunks_with_hooks,
+    parse_vertex_stream, parse_vertex_stream_with_hooks,
 };
 pub use provider::{MAX_VERTEX_FLEX_REQUEST_BYTES, VertexGeminiProvider};
 pub use replay::{
     InMemoryReplayPayloadStore, ReplayPayloadStore, VertexCallCorrelation,
     VertexCorrelationPayload, VertexSignedBlocksPayload, VertexSignedPartKind,
     VertexSignedPartRecord, VertexSignedSegment, load_verified_payload, store_verified_payload,
+};
+pub use thinking::{
+    GEMINI_25_BUDGET_HIGH, GEMINI_25_BUDGET_LOW, GEMINI_25_BUDGET_MAX, GEMINI_25_BUDGET_MEDIUM,
+    GEMINI_25_BUDGET_MINIMAL, GEMINI_25_BUDGET_OFF, VertexCacheRetentionPlan, clamp_vertex_effort,
+    default_vertex_effort, gemini_25_thinking_budget_for_effort, is_gemini_3_or_newer_model,
+    is_gemini_25_flash_lite_model, is_gemini_25_model, map_vertex_service_tier_header,
+    map_vertex_service_tier_header_for_location, resolve_gemini_25_thinking_budget,
+    resolve_vertex_cache_retention, resolve_vertex_thinking_config, supported_vertex_efforts,
 };

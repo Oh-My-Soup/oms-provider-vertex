@@ -8,13 +8,14 @@ use async_trait::async_trait;
 use oms_contracts::{
     CredentialScope, HttpBrokerRequest, LogicalCallId, ModelRequestOptions, ProjectionConstraints,
     ProviderEvent, ProviderRequestEnvelope, ProviderRequestPlan, ProviderTurnResult, ReplayMode,
-    ServiceTier, TurnId,
+    TurnId,
 };
 use oms_provider_support::{
     EventGate, ImagePayloadResolver, PendingTurnCommit, PreDeltaAttemptOutcome, PreDeltaRetryError,
-    ProjectionOutline, ResponseBody, RetryPolicy, RetryableHttpOutcome, TokioRetrySleeper,
-    TurnAckTracker, classify_http_response, classify_turn_completion, estimate_plan_tokens,
-    is_retryable_http_status, is_retryable_sdk_error, parse_error_json, run_pre_delta_turn,
+    ProjectionOutline, ResponseBody, RetryPolicy, RetryableHttpOutcome, StreamHealConfig,
+    ThinkingLoopConfig, TokioRetrySleeper, TurnAckTracker, classify_http_response,
+    classify_turn_completion, estimate_plan_tokens, is_retryable_http_status,
+    is_retryable_sdk_error, parse_error_json, run_pre_delta_turn,
 };
 use oms_sdk::{CancelSignal, HttpCredentialBroker, Provider, SdkError};
 use tokio::sync::mpsc;
@@ -23,16 +24,18 @@ use crate::{
     config::{
         Clock, EpochProvider, EpochSnapshot, LogicalCallIdAllocator, PROVIDER_ID,
         PROVIDER_MODULE_ID, StaticEpochProvider, SystemClock, VertexGeminiConfig,
-        VertexServiceTier,
     },
     encode::{
         ContributionResolver, EncodeOptions, EncodedVertexRequest, effective_model,
         encode_vertex_request_with_options,
     },
     error::{ERROR_FORMAT, VertexError, is_vertex_context_overflow},
-    model_rules::model_supports_flex_tier,
-    parse::{ParseContext, StreamFinishError, VertexSseParser, parse_vertex_body_with_gate},
+    parse::{
+        ParseContext, StreamFinishError, VertexSseParser, VertexStreamHooks,
+        parse_vertex_body_with_gate,
+    },
     replay::{InMemoryReplayPayloadStore, ReplayPayloadStore},
+    thinking::map_vertex_service_tier_header_for_request,
 };
 
 /// Maximum serialized HTTP request body size (20 MB) allowed by Vertex AI Flex pay-as-you-go.
@@ -57,17 +60,19 @@ pub struct VertexGeminiProvider {
     image_resolver: Option<Arc<dyn ImagePayloadResolver>>,
     replay_store: Arc<dyn ReplayPayloadStore>,
     logical_call_ids: LogicalCallIdAllocator,
+    stream_hooks: VertexStreamHooks,
 }
 
 #[expect(
     clippy::missing_fields_in_debug,
-    reason = "Debug exposes only the provider id and config; host handles and runtime state stay out"
+    reason = "Debug exposes only the provider id, config, and stream hooks; host handles and runtime state stay out"
 )]
 impl fmt::Debug for VertexGeminiProvider {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("VertexGeminiProvider")
             .field("provider_id", &PROVIDER_ID)
             .field("config", &self.config)
+            .field("stream_hooks", &self.stream_hooks)
             .finish()
     }
 }
@@ -89,6 +94,7 @@ impl VertexGeminiProvider {
             image_resolver: None,
             replay_store: Arc::new(InMemoryReplayPayloadStore::new()),
             logical_call_ids: LogicalCallIdAllocator::default(),
+            stream_hooks: VertexStreamHooks::default(),
         })
     }
 
@@ -129,9 +135,33 @@ impl VertexGeminiProvider {
         self
     }
 
+    /// Configure optional streaming hooks ([`oms_provider_support::StreamMarkupHealer`] and/or
+    /// [`oms_provider_support::ThinkingLoopDetector`]).
+    pub const fn with_stream_hooks(mut self, hooks: VertexStreamHooks) -> Self {
+        self.stream_hooks = hooks;
+        self
+    }
+
+    /// Enable [`oms_provider_support::StreamMarkupHealer`] with `config` on streamed responses.
+    pub const fn with_stream_heal_config(mut self, config: StreamHealConfig) -> Self {
+        self.stream_hooks.stream_heal = Some(config);
+        self
+    }
+
+    /// Enable [`oms_provider_support::ThinkingLoopDetector`] with `config` on streamed responses.
+    pub const fn with_thinking_loop_config(mut self, config: ThinkingLoopConfig) -> Self {
+        self.stream_hooks.thinking_loop = Some(config);
+        self
+    }
+
     /// Borrow the provider's immutable configuration.
     pub fn config(&self) -> &VertexGeminiConfig {
         &self.config
+    }
+
+    /// Return the active optional [`VertexStreamHooks`].
+    pub const fn stream_hooks(&self) -> VertexStreamHooks {
+        self.stream_hooks
     }
 
     /// Return the active bounded pre-delta [`RetryPolicy`].
@@ -162,7 +192,7 @@ impl VertexGeminiProvider {
     }
 
     /// Build the brokered [`HttpBrokerRequest`] applying additive [`ModelRequestOptions`]
-    /// (such as [`ServiceTier`] mapped onto `x-vertex-ai-llm-shared-request-type`).
+    /// (such as [`oms_contracts::ServiceTier`] mapped onto `x-vertex-ai-llm-shared-request-type`).
     ///
     /// - Vertex Flex pay-as-you-go (`"flex"`) is emitted only when
     ///   [`VertexGeminiConfig::location`] is `global`, the effective model supports Flex
@@ -210,25 +240,13 @@ impl VertexGeminiProvider {
 
         let target_model =
             model_from_endpoint_url(&encoded.endpoint_url).unwrap_or(self.config.model.as_str());
-        let requested_tier = match options.service_tier {
-            ServiceTier::Fast | ServiceTier::UltraFast => Some(VertexServiceTier::Priority),
-            ServiceTier::Slow => Some(VertexServiceTier::Flex),
-            ServiceTier::Default => self.config.service_tier,
-        };
-        let effective_tier = match requested_tier {
-            Some(VertexServiceTier::Flex)
-                if !self.config.location.supports_flex_tier()
-                    || !model_supports_flex_tier(target_model)
-                    || encoded.body_bytes.len() > MAX_VERTEX_FLEX_REQUEST_BYTES =>
-            {
-                None
-            }
-            Some(VertexServiceTier::Priority) if !self.config.location.supports_priority_tier() => {
-                None
-            }
-            other => other,
-        };
-        if let Some(tier_header) = effective_tier.and_then(VertexServiceTier::as_wire_str) {
+        if let Some(tier_header) = map_vertex_service_tier_header_for_request(
+            options.service_tier,
+            self.config.service_tier,
+            &self.config.location,
+            target_model,
+            encoded.body_bytes.len(),
+        ) {
             headers.insert(
                 "x-vertex-ai-llm-shared-request-type".to_owned(),
                 tier_header.to_owned(),
@@ -441,7 +459,7 @@ impl VertexGeminiProvider {
         };
 
         let result = if is_sse {
-            let mut parser = VertexSseParser::default();
+            let mut parser = VertexSseParser::with_hooks(self.stream_hooks);
             loop {
                 match body.next_chunk().await {
                     Ok(Some(chunk)) => {
@@ -493,6 +511,7 @@ impl VertexGeminiProvider {
                 &parse_ctx,
                 &self.logical_call_ids,
                 replay_store,
+                self.stream_hooks,
                 &mut gate,
             )
             .await

@@ -3,6 +3,8 @@
 //! `usageMetadata` extraction, and RFC-0001 B4 explicit/positional function-call correlation.
 
 mod finish;
+mod hooks;
+mod pieces;
 mod stream;
 
 use std::collections::HashMap;
@@ -14,27 +16,44 @@ use oms_contracts::{
     ToolCallSpec, TurnId,
 };
 pub use oms_provider_support::is_sse_response;
-use oms_provider_support::{EventGate, scrub_error_label, scrub_error_message};
+use oms_provider_support::{
+    EventGate, MAX_SSE_BODY_BYTES, SseBodyError, scrub_error_label, scrub_error_message,
+};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-use self::finish::{
-    aborted_finish_reason, determine_finish_reason, is_malformed_finish_reason,
-    is_safety_or_refusal_finish_reason, parse_usage_metadata,
-};
 pub(crate) use self::stream::StreamFinishError;
-pub use self::stream::{VertexSseParser, parse_vertex_chunks, parse_vertex_stream};
+use self::{
+    finish::{
+        aborted_finish_reason, collect_aborted_assistant_content, determine_finish_reason,
+        is_malformed_finish_reason, is_safety_or_refusal_finish_reason, parse_usage_metadata,
+    },
+    hooks::{StreamHookState, emit_healed_flush, flush_healer_into_parts, ingest_healed_text_part},
+    pieces::{
+        ExplicitIdField, PartState, ThoughtOrigin, append_same_chunk_text_tail, append_text_part,
+        append_thought_part, join_pieces, pieces_to_segments,
+    },
+    stream::sse_limit_error,
+};
+pub use self::{
+    hooks::VertexStreamHooks,
+    stream::{
+        VertexSseParser, parse_vertex_chunks, parse_vertex_chunks_with_hooks, parse_vertex_stream,
+        parse_vertex_stream_with_hooks,
+    },
+};
 use crate::{
     config::{LogicalCallIdAllocator, PROVIDER_MODULE_ID},
     error::{ERROR_FORMAT, MalformedCorrelationKind, VertexError},
     replay::{
         ReplayPayloadStore, VertexCallCorrelation, VertexCorrelationPayload,
         VertexSignedBlocksPayload, VertexSignedPartKind, VertexSignedPartRecord,
-        VertexSignedSegment, store_verified_payload,
+        store_verified_payload,
     },
 };
 
-/// Contextual metadata needed to mint durable [`ReplayAttachment`]s during Vertex response parsing.
+/// Contextual metadata needed to mint durable [`oms_contracts::ReplayAttachment`]s during Vertex
+/// response parsing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParseContext {
     pub turn_id: TurnId,
@@ -42,104 +61,6 @@ pub struct ParseContext {
     pub base_projection_digest: ContentDigest,
     pub compatibility_key: ReplayCompatibilityKey,
     pub now_unix_ms: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ExplicitIdField {
-    Omitted,
-    Explicit(String),
-}
-
-#[derive(Debug, Clone)]
-struct TextPiece {
-    text: String,
-    thought_signature: Option<String>,
-}
-
-#[derive(Debug, Clone)]
-enum PartState {
-    Thought {
-        pieces: Vec<TextPiece>,
-    },
-    Text {
-        pieces: Vec<TextPiece>,
-    },
-    FunctionCall {
-        logical_call_id: LogicalCallId,
-        call_ordinal: usize,
-        raw_name: String,
-        explicit_id: ExplicitIdField,
-        arguments_json: Value,
-        thought_signature: Option<String>,
-    },
-}
-
-fn push_text_piece(pieces: &mut Vec<TextPiece>, piece: &str, thought_sig: Option<String>) {
-    if piece.is_empty() && thought_sig.is_none() {
-        return;
-    }
-    if thought_sig.is_none() {
-        if let Some(last) = pieces
-            .last_mut()
-            .filter(|last| last.thought_signature.is_none())
-        {
-            last.text.push_str(piece);
-            return;
-        }
-    }
-    pieces.push(TextPiece {
-        text: piece.to_owned(),
-        thought_signature: thought_sig,
-    });
-}
-
-fn join_pieces(pieces: &[TextPiece]) -> String {
-    let total_len: usize = pieces.iter().map(|piece| piece.text.len()).sum();
-    let mut joined = String::with_capacity(total_len);
-    for piece in pieces {
-        joined.push_str(&piece.text);
-    }
-    joined
-}
-
-fn pieces_to_segments(pieces: &[TextPiece]) -> Vec<VertexSignedSegment> {
-    if pieces.len() <= 1 {
-        Vec::new()
-    } else {
-        pieces
-            .iter()
-            .map(|piece| VertexSignedSegment {
-                text: piece.text.clone(),
-                thought_signature: piece.thought_signature.clone(),
-            })
-            .collect()
-    }
-}
-
-/// Text and reasoning of a broken-off reply, without its signatures and calls.
-fn unsigned_content(parts: Vec<PartState>) -> Vec<ContentBlock> {
-    let mut content = Vec::new();
-    for part in parts {
-        match part {
-            PartState::Text { pieces } => {
-                let text = join_pieces(&pieces);
-                if !text.is_empty() {
-                    content.push(ContentBlock::Text { text });
-                }
-            }
-            PartState::Thought { pieces } => {
-                let text = join_pieces(&pieces);
-                if !text.is_empty() {
-                    content.push(ContentBlock::Reasoning {
-                        text,
-                        signature: None,
-                    });
-                }
-            }
-            PartState::FunctionCall { .. } => {}
-        }
-    }
-    content
 }
 
 #[derive(Debug, Default)]
@@ -153,9 +74,17 @@ struct StreamAccumulator {
     parts: Vec<PartState>,
     next_call_ordinal: usize,
     seen_any_chunk: bool,
+    hooks: StreamHookState,
 }
 
 impl StreamAccumulator {
+    fn with_hooks(hooks: VertexStreamHooks) -> Self {
+        Self {
+            hooks: StreamHookState::from_hooks(hooks),
+            ..Self::default()
+        }
+    }
+
     /// Whether the last chunk of a reply has arrived.
     const fn has_end_marker(&self) -> bool {
         self.finish_reason.is_some() || self.prompt_block_reason.is_some()
@@ -192,8 +121,28 @@ pub async fn parse_vertex_body(
     replay_store: Option<&dyn ReplayPayloadStore>,
     event_tx: &mpsc::Sender<ProviderEvent>,
 ) -> Result<ProviderTurnResult, VertexError> {
+    parse_vertex_body_with_hooks(
+        json_bytes,
+        ctx,
+        id_alloc,
+        replay_store,
+        VertexStreamHooks::default(),
+        event_tx,
+    )
+    .await
+}
+
+/// Parse a non-streaming Vertex AI Gemini JSON response with optional [`VertexStreamHooks`].
+pub async fn parse_vertex_body_with_hooks(
+    json_bytes: &[u8],
+    ctx: &ParseContext,
+    id_alloc: &LogicalCallIdAllocator,
+    replay_store: Option<&dyn ReplayPayloadStore>,
+    hooks: VertexStreamHooks,
+    event_tx: &mpsc::Sender<ProviderEvent>,
+) -> Result<ProviderTurnResult, VertexError> {
     let mut gate = EventGate::passthrough(event_tx);
-    parse_vertex_body_with_gate(json_bytes, ctx, id_alloc, replay_store, &mut gate).await
+    parse_vertex_body_with_gate(json_bytes, ctx, id_alloc, replay_store, hooks, &mut gate).await
 }
 
 pub(crate) async fn parse_vertex_body_with_gate(
@@ -201,13 +150,19 @@ pub(crate) async fn parse_vertex_body_with_gate(
     ctx: &ParseContext,
     id_alloc: &LogicalCallIdAllocator,
     replay_store: Option<&dyn ReplayPayloadStore>,
+    hooks: VertexStreamHooks,
     gate: &mut EventGate<'_>,
 ) -> Result<ProviderTurnResult, VertexError> {
+    if json_bytes.len() > MAX_SSE_BODY_BYTES {
+        return Err(sse_limit_error(SseBodyError::BodyTooLong {
+            length: json_bytes.len(),
+        }));
+    }
     let payload: Value = serde_json::from_slice(json_bytes).map_err(|error| {
         VertexError::MalformedResponse(format!("invalid Vertex JSON response body: {error}"))
     })?;
 
-    let mut acc = StreamAccumulator::default();
+    let mut acc = StreamAccumulator::with_hooks(hooks);
     match &payload {
         Value::Object(_) => {
             ingest_chunk(&mut acc, &payload, ctx, id_alloc, gate).await?;
@@ -325,6 +280,8 @@ async fn ingest_part(
         .map(ToOwned::to_owned);
 
     if let Some(fc) = part.get("functionCall") {
+        flush_healer_into_parts(acc, gate).await?;
+
         let logical_call_id = id_alloc.allocate()?;
         let call_ordinal = acc.next_call_ordinal;
         acc.next_call_ordinal += 1;
@@ -373,7 +330,10 @@ async fn ingest_part(
 
     let is_thought = part.get("thought").and_then(Value::as_bool) == Some(true);
     if is_thought {
+        flush_healer_into_parts(acc, gate).await?;
+
         let piece = part.get("text").and_then(Value::as_str).unwrap_or("");
+        acc.hooks.inspect_thinking(piece)?;
         if !piece.is_empty() {
             send_gate_event(
                 gate,
@@ -384,27 +344,21 @@ async fn ingest_part(
             .await?;
         }
 
-        // Keep consecutive streamed thought chunks inside one logical Reasoning block while
-        // preserving exact per-piece signature boundaries for replay (only coalescing adjacent
-        // unsigned chunks so signed and unsigned pieces are never merged together).
-        if allow_coalesce {
-            if let Some(PartState::Thought { pieces }) = acc.parts.last_mut() {
-                push_text_piece(pieces, piece, thought_sig);
-                return Ok(());
-            }
-        }
-        if !piece.is_empty() || thought_sig.is_some() {
-            acc.parts.push(PartState::Thought {
-                pieces: vec![TextPiece {
-                    text: piece.to_owned(),
-                    thought_signature: thought_sig,
-                }],
-            });
-        }
+        append_thought_part(
+            &mut acc.parts,
+            piece,
+            thought_sig,
+            ThoughtOrigin::Native,
+            allow_coalesce,
+        );
         return Ok(());
     }
 
     if let Some(piece) = part.get("text").and_then(Value::as_str) {
+        if acc.hooks.has_healer() {
+            return ingest_healed_text_part(acc, piece, thought_sig, allow_coalesce, gate).await;
+        }
+
         if !piece.is_empty() {
             send_gate_event(
                 gate,
@@ -414,28 +368,14 @@ async fn ingest_part(
             )
             .await?;
         }
-
-        if allow_coalesce {
-            if let Some(PartState::Text { pieces }) = acc.parts.last_mut() {
-                push_text_piece(pieces, piece, thought_sig);
-                return Ok(());
-            }
-        }
-        if !piece.is_empty() || thought_sig.is_some() {
-            acc.parts.push(PartState::Text {
-                pieces: vec![TextPiece {
-                    text: piece.to_owned(),
-                    thought_signature: thought_sig,
-                }],
-            });
-        }
+        append_text_part(&mut acc.parts, piece, thought_sig, allow_coalesce);
     }
 
     Ok(())
 }
 
 async fn finalize_turn(
-    acc: StreamAccumulator,
+    mut acc: StreamAccumulator,
     ctx: &ParseContext,
     replay_store: Option<&dyn ReplayPayloadStore>,
     gate: &mut EventGate<'_>,
@@ -515,11 +455,25 @@ async fn finalize_turn(
         }
     }
 
+    // Flush optional StreamMarkupHealer & ThinkingLoopDetector hooks on clean EOF.
+    if let Some(tail) = acc.hooks.finish()? {
+        emit_healed_flush(&mut acc, tail, gate).await?;
+    } else {
+        for pending_sig in acc.hooks.drain_pending_text_signatures() {
+            append_text_part(
+                &mut acc.parts,
+                "",
+                Some(pending_sig.signature),
+                pending_sig.allow_coalesce,
+            );
+        }
+    }
+
     // A reply that was broken off (e.g. `OTHER`, `LANGUAGE`, `TOO_MANY_TOOL_CALLS`)
     // keeps arrived text and unsigned reasoning, but never proposes or executes tool calls
     // or produces replay attachments.
     if let Some(finish_reason) = aborted_finish_reason(acc.finish_reason.as_deref()) {
-        let assistant_content = unsigned_content(acc.parts);
+        let assistant_content = collect_aborted_assistant_content(acc.parts);
 
         if has_usage {
             send_gate_event(gate, ProviderEvent::UsageUpdate(usage)).await?;
@@ -550,7 +504,7 @@ async fn finalize_turn(
     let mut part_index = 0usize;
     for part in acc.parts {
         let is_sent_back = match part {
-            PartState::Thought { pieces } => {
+            PartState::Thought { pieces, .. } => {
                 let text = join_pieces(&pieces);
                 let first_sig = pieces
                     .iter()
@@ -700,6 +654,68 @@ async fn finalize_turn(
     Ok(result)
 }
 
+fn build_replay_attachments(
+    ctx: &ParseContext,
+    response_id: Option<&str>,
+    signed_parts: Vec<VertexSignedPartRecord>,
+    correlations: Vec<VertexCallCorrelation>,
+    replay_store: Option<&dyn ReplayPayloadStore>,
+) -> Result<Vec<ReplayAttachment>, VertexError> {
+    let owner = ModuleId::new(PROVIDER_MODULE_ID)?;
+    let format_version = semver::Version::parse(PROVIDER_ATTACHMENT_VERSION)
+        .unwrap_or_else(|_| semver::Version::new(0, 1, 0));
+
+    let mut attachments = Vec::new();
+
+    if !signed_parts.is_empty() {
+        let payload = VertexSignedBlocksPayload {
+            response_id: response_id.map(ToOwned::to_owned),
+            turn_id: ctx.turn_id,
+            covered_entries: ctx.covered_entries.clone(),
+            parts: signed_parts,
+        };
+        let bytes =
+            serde_json::to_vec(&payload).map_err(|error| VertexError::Json(error.to_string()))?;
+        let payload_ref = store_verified_payload(replay_store, bytes)?;
+
+        attachments.push(ReplayAttachment {
+            owner: owner.clone(),
+            format_version: format_version.clone(),
+            scope: format!("turn:{}:thought_signatures", ctx.turn_id.as_u64()),
+            covered_entries: ctx.covered_entries.clone(),
+            base_projection_digest: ctx.base_projection_digest.clone(),
+            compatibility_key: ctx.compatibility_key.clone(),
+            payload_ref,
+            replay_mode: ReplayMode::SignedBlock,
+        });
+    }
+
+    if !correlations.is_empty() {
+        let payload = VertexCorrelationPayload {
+            response_id: response_id.map(ToOwned::to_owned),
+            turn_id: ctx.turn_id,
+            covered_entries: ctx.covered_entries.clone(),
+            correlations,
+        };
+        let bytes =
+            serde_json::to_vec(&payload).map_err(|error| VertexError::Json(error.to_string()))?;
+        let payload_ref = store_verified_payload(replay_store, bytes)?;
+
+        attachments.push(ReplayAttachment {
+            owner,
+            format_version,
+            scope: format!("turn:{}:correlation_metadata", ctx.turn_id.as_u64()),
+            covered_entries: ctx.covered_entries.clone(),
+            base_projection_digest: ctx.base_projection_digest.clone(),
+            compatibility_key: ctx.compatibility_key.clone(),
+            payload_ref,
+            replay_mode: ReplayMode::CorrelationMetadata,
+        });
+    }
+
+    Ok(attachments)
+}
+
 fn validate_function_call_batch(parts: &[PartState]) -> Result<(), VertexError> {
     let mut explicit_id_order: Vec<String> = Vec::new();
     let mut logical_ids_by_explicit: HashMap<String, Vec<LogicalCallId>> = HashMap::new();
@@ -787,68 +803,6 @@ fn validate_function_call_batch(parts: &[PartState]) -> Result<(), VertexError> 
     Ok(())
 }
 
-fn build_replay_attachments(
-    ctx: &ParseContext,
-    response_id: Option<&str>,
-    signed_parts: Vec<VertexSignedPartRecord>,
-    correlations: Vec<VertexCallCorrelation>,
-    replay_store: Option<&dyn ReplayPayloadStore>,
-) -> Result<Vec<ReplayAttachment>, VertexError> {
-    let owner = ModuleId::new(PROVIDER_MODULE_ID)?;
-    let format_version = semver::Version::parse(PROVIDER_ATTACHMENT_VERSION)
-        .unwrap_or_else(|_| semver::Version::new(0, 1, 0));
-
-    let mut attachments = Vec::new();
-
-    if !signed_parts.is_empty() {
-        let payload = VertexSignedBlocksPayload {
-            response_id: response_id.map(ToOwned::to_owned),
-            turn_id: ctx.turn_id,
-            covered_entries: ctx.covered_entries.clone(),
-            parts: signed_parts,
-        };
-        let bytes =
-            serde_json::to_vec(&payload).map_err(|error| VertexError::Json(error.to_string()))?;
-        let payload_ref = store_verified_payload(replay_store, bytes)?;
-
-        attachments.push(ReplayAttachment {
-            owner: owner.clone(),
-            format_version: format_version.clone(),
-            scope: format!("turn:{}:thought_signatures", ctx.turn_id.as_u64()),
-            covered_entries: ctx.covered_entries.clone(),
-            base_projection_digest: ctx.base_projection_digest.clone(),
-            compatibility_key: ctx.compatibility_key.clone(),
-            payload_ref,
-            replay_mode: ReplayMode::SignedBlock,
-        });
-    }
-
-    if !correlations.is_empty() {
-        let payload = VertexCorrelationPayload {
-            response_id: response_id.map(ToOwned::to_owned),
-            turn_id: ctx.turn_id,
-            covered_entries: ctx.covered_entries.clone(),
-            correlations,
-        };
-        let bytes =
-            serde_json::to_vec(&payload).map_err(|error| VertexError::Json(error.to_string()))?;
-        let payload_ref = store_verified_payload(replay_store, bytes)?;
-
-        attachments.push(ReplayAttachment {
-            owner,
-            format_version,
-            scope: format!("turn:{}:correlation_metadata", ctx.turn_id.as_u64()),
-            covered_entries: ctx.covered_entries.clone(),
-            base_projection_digest: ctx.base_projection_digest.clone(),
-            compatibility_key: ctx.compatibility_key.clone(),
-            payload_ref,
-            replay_mode: ReplayMode::CorrelationMetadata,
-        });
-    }
-
-    Ok(attachments)
-}
-
 async fn ensure_acknowledged(
     acc: &mut StreamAccumulator,
     ctx: &ParseContext,
@@ -868,7 +822,7 @@ async fn ensure_acknowledged(
     Ok(())
 }
 
-async fn send_gate_event(
+pub(super) async fn send_gate_event(
     gate: &mut EventGate<'_>,
     event: ProviderEvent,
 ) -> Result<(), VertexError> {

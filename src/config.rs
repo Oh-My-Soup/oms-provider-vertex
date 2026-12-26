@@ -5,7 +5,8 @@
 use std::collections::BTreeMap;
 
 use oms_contracts::{
-    ProviderAccountAffinity, RedirectPolicy, ReplayCompatibilityKey, SecretHandleId,
+    CacheRetention, EffortPolicy, ProviderAccountAffinity, RedirectPolicy, ReplayCompatibilityKey,
+    SecretHandleId, ThinkingEffort,
 };
 pub use oms_provider_support::{LogicalCallIdAllocator, RetryPolicy};
 pub use oms_sdk::{
@@ -141,6 +142,16 @@ pub struct VertexThinkingConfig {
 }
 
 impl VertexThinkingConfig {
+    /// Construct a thinking config that explicitly disables Gemini 2.5 thinking
+    /// (`thinkingBudget: 0`, `includeThoughts: false`).
+    pub const fn off() -> Self {
+        Self {
+            include_thoughts: false,
+            thinking_budget: Some(0),
+            thinking_level: None,
+        }
+    }
+
     /// Construct a thinking config requesting thought summaries with an explicit token budget.
     pub const fn with_budget(budget: u32) -> Self {
         Self {
@@ -157,6 +168,12 @@ impl VertexThinkingConfig {
             thinking_budget: None,
             thinking_level: Some(level),
         }
+    }
+
+    /// Override whether thought summary parts (`thought: true`) are included in responses.
+    pub const fn with_include_thoughts(mut self, include_thoughts: bool) -> Self {
+        self.include_thoughts = include_thoughts;
+        self
     }
 }
 
@@ -247,9 +264,16 @@ pub struct VertexGeminiConfig {
     /// Optional `generationConfig.maxOutputTokens`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<u32>,
-    /// Optional `generationConfig.thinkingConfig`.
+    /// Optional `generationConfig.thinkingConfig` override (takes precedence over `thinking_effort`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<VertexThinkingConfig>,
+    /// Optional model-aware [`EffortPolicy`] resolved dynamically into Gemini 2.5 integer
+    /// `thinkingBudget` (`off: 0`, effort-clamped budgets) or Gemini 3+ `thinkingLevel`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_effort: Option<EffortPolicy>,
+    /// Optional upper ceiling clamping [`Self::thinking_effort`] (e.g. for subagent effort caps).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_effort_ceiling: Option<ThinkingEffort>,
     /// Optional Vertex AI `safetySettings` entries.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub safety_settings: Vec<VertexSafetySetting>,
@@ -259,6 +283,10 @@ pub struct VertexGeminiConfig {
     /// Optional caller-owned Vertex context-cache resource name (`cachedContent`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cached_content: Option<String>,
+    /// Default prompt-cache retention hint when per-request `ModelRequestOptions::cache_retention`
+    /// is [`CacheRetention::Default`].
+    #[serde(default)]
+    pub cache_retention: CacheRetention,
     /// Optional Vertex request service tier header control (`x-vertex-ai-llm-shared-request-type`).
     /// `Flex` is sent only on [`VertexLocation::Global`] for Flex-supported models with request
     /// bodies up to 20 MB; `Priority` is sent only on `global`, `us`, or `eu` locations.
@@ -320,9 +348,12 @@ impl VertexGeminiConfig {
             system_instruction_override: None,
             max_output_tokens: None,
             thinking: None,
+            thinking_effort: None,
+            thinking_effort_ceiling: None,
             safety_settings: Vec::new(),
             labels: BTreeMap::new(),
             cached_content: None,
+            cache_retention: CacheRetention::Default,
             service_tier: None,
             redirect_policy: RedirectPolicy::DenyAll,
             timeout_ms: DEFAULT_TIMEOUT_MS,
@@ -376,6 +407,26 @@ impl VertexGeminiConfig {
         self
     }
 
+    /// Configure a model-aware persistent [`ThinkingEffort`] resolved into Gemini 2.5
+    /// `thinkingBudget` or Gemini 3+ `thinkingLevel` at encode time.
+    pub const fn with_thinking_effort(mut self, effort: ThinkingEffort) -> Self {
+        self.thinking_effort = Some(EffortPolicy::Persistent(effort));
+        self
+    }
+
+    /// Configure a model-aware [`EffortPolicy`] resolved into Gemini 2.5 `thinkingBudget` or
+    /// Gemini 3+ `thinkingLevel` at encode time.
+    pub const fn with_effort_policy(mut self, policy: EffortPolicy) -> Self {
+        self.thinking_effort = Some(policy);
+        self
+    }
+
+    /// Cap model-aware [`Self::thinking_effort`] resolution at `ceiling`.
+    pub const fn with_thinking_effort_ceiling(mut self, ceiling: ThinkingEffort) -> Self {
+        self.thinking_effort_ceiling = Some(ceiling);
+        self
+    }
+
     pub fn with_safety_settings(mut self, safety_settings: Vec<VertexSafetySetting>) -> Self {
         self.safety_settings = safety_settings;
         self
@@ -393,6 +444,13 @@ impl VertexGeminiConfig {
 
     pub fn with_cached_content(mut self, cached_content: impl Into<String>) -> Self {
         self.cached_content = Some(cached_content.into());
+        self
+    }
+
+    /// Set the default [`CacheRetention`] hint used when per-request options leave retention at
+    /// [`CacheRetention::Default`].
+    pub const fn with_cache_retention(mut self, cache_retention: CacheRetention) -> Self {
+        self.cache_retention = cache_retention;
         self
     }
 
@@ -433,6 +491,21 @@ impl VertexGeminiConfig {
 
         if let Some(ref quota_proj) = self.quota_project_id {
             let _ = validate_project_id(quota_proj)?;
+        }
+        if let Some(ref thinking) = self.thinking {
+            if thinking.thinking_budget.is_some() && thinking.thinking_level.is_some() {
+                return Err(VertexError::InvalidConfig(
+                    "thinkingConfig must not set both `thinking_budget` and `thinking_level`"
+                        .to_owned(),
+                ));
+            }
+        }
+        if let Some(ref cached) = self.cached_content {
+            if cached.trim().is_empty() || cached.bytes().any(|byte| byte < 0x20 || byte == 0x7F) {
+                return Err(VertexError::InvalidConfig(
+                    "cached_content must be non-empty without control characters".to_owned(),
+                ));
+            }
         }
         for (key, value) in &self.labels {
             if key.trim().is_empty() || key.contains('\r') || key.contains('\n') {
@@ -668,32 +741,69 @@ fn reject_forbidden_segment_patterns(field: &str, raw: &str) -> Result<(), Verte
     Ok(())
 }
 
+fn has_url_path_traversal(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    path.split('/').any(|seg| seg == ".." || seg == ".")
+        || path.contains('\\')
+        || lower.contains("%2e")
+        || lower.contains("%2f")
+        || lower.contains("%5c")
+        || lower.contains("%00")
+}
+
 fn resolve_vertex_base_url(config: &VertexGeminiConfig) -> Result<String, VertexError> {
     let api_version = validate_api_version(&config.api_version)?;
 
     if let Some(ref raw_override) = config.endpoint_override {
+        // The URL is not shown in errors, because it can contain a password or a key.
+        if raw_override.bytes().any(|byte| byte.is_ascii_control()) {
+            return Err(VertexError::InvalidConfig(
+                "endpoint_override must not contain ASCII control characters".to_owned(),
+            ));
+        }
         let trimmed = raw_override.trim();
         if trimmed.is_empty() {
             return Err(VertexError::InvalidConfig(
                 "endpoint_override must not be empty when set".to_owned(),
             ));
         }
-        if let Some(after_scheme) = trimmed.split_once("://").map(|(_, rest)| rest) {
-            let path_and_more = after_scheme.split_once('/').map_or("", |(_, path)| path);
-            let raw_path = path_and_more.split(['?', '#']).next().unwrap_or("");
-            let lower_raw = raw_path.to_ascii_lowercase();
-            if raw_path.split('/').any(|seg| seg == "..")
-                || raw_path.contains('\\')
-                || lower_raw.contains("%2e")
-                || lower_raw.contains("%2f")
-                || lower_raw.contains("%5c")
-            {
-                return Err(VertexError::InvalidConfig(
-                    "endpoint_override path must not contain traversal segments".to_owned(),
-                ));
-            }
+        if trimmed.chars().any(char::is_whitespace) {
+            return Err(VertexError::InvalidConfig(
+                "endpoint_override must not contain whitespace".to_owned(),
+            ));
         }
-        // The URL is not shown, because it can contain a password or a key.
+        let Some((raw_scheme, after_scheme)) = trimmed.split_once("://") else {
+            return Err(VertexError::InvalidConfig(
+                "endpoint_override must begin with https:// or http://".to_owned(),
+            ));
+        };
+        if !(raw_scheme.eq_ignore_ascii_case("https") || raw_scheme.eq_ignore_ascii_case("http")) {
+            return Err(VertexError::InvalidConfig(format!(
+                "unsupported endpoint_override scheme `{raw_scheme}`; only https and http are permitted"
+            )));
+        }
+        let before_query_or_frag = after_scheme.split(['?', '#']).next().unwrap_or("");
+        if before_query_or_frag.contains('\\') {
+            return Err(VertexError::InvalidConfig(
+                "endpoint_override must not contain backslashes".to_owned(),
+            ));
+        }
+        let (raw_authority, raw_path) = before_query_or_frag
+            .split_once('/')
+            .map_or((before_query_or_frag, ""), |(authority, path)| {
+                (authority, path)
+            });
+        if raw_authority.contains('@') {
+            return Err(VertexError::InvalidConfig(
+                "endpoint_override must not contain embedded userinfo (user:pass@host)".to_owned(),
+            ));
+        }
+        if has_url_path_traversal(raw_path) {
+            return Err(VertexError::InvalidConfig(
+                "endpoint_override path must not contain traversal segments".to_owned(),
+            ));
+        }
+
         let parsed = Url::parse(trimmed).map_err(|err| {
             VertexError::InvalidConfig(format!("invalid endpoint_override: {err}"))
         })?;
@@ -727,12 +837,7 @@ fn resolve_vertex_base_url(config: &VertexGeminiConfig) -> Result<String, Vertex
                     .to_owned(),
             ));
         }
-        let lower_path = parsed.path().to_ascii_lowercase();
-        if parsed.path().split('/').any(|segment| segment == "..")
-            || lower_path.contains("%2e")
-            || lower_path.contains("%2f")
-            || lower_path.contains("%5c")
-        {
+        if has_url_path_traversal(parsed.path()) {
             return Err(VertexError::InvalidConfig(
                 "endpoint_override path must not contain traversal segments".to_owned(),
             ));

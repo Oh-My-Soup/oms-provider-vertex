@@ -25,8 +25,8 @@ use oms_provider_support::MAX_SSE_BODY_BYTES;
 use oms_provider_vertex::{
     EncodeOptions, FixedClock, GOOGLE_VERTEX_API_FAMILY, InMemoryContributionResolver,
     InMemoryReplayPayloadStore, LogicalCallIdAllocator, MalformedCorrelationKind, PROVIDER_ID,
-    PROVIDER_MODULE_ID, ParseContext, ReplayPayloadStore, RetryPolicy, VertexError,
-    VertexGeminiConfig, VertexGeminiProvider, VertexLocation, VertexSafetySetting,
+    PROVIDER_MODULE_ID, ParseContext, ReplayPayloadStore, RetryPolicy, StreamHealConfig,
+    VertexError, VertexGeminiConfig, VertexGeminiProvider, VertexLocation, VertexSafetySetting,
     VertexServiceTier, VertexThinkingConfig, VertexThinkingLevel,
     encode_vertex_request_with_options, is_sse_response, parse_vertex_chunks,
     resolve_vertex_endpoint,
@@ -2736,4 +2736,50 @@ async fn broken_off_finish_reason_suppresses_tool_calls_and_replay_attachments()
             "must not emit ToolCallProposed for broken finishReason={broken}"
         );
     }
+    // With StreamMarkupHealer active, a broken-off reply still flushes arrived buffered text and
+    // routed reasoning while suppressing tool calls and replay attachments.
+    let healed_payload = json!({
+        "candidates": [{
+            "finishReason": "OTHER",
+            "content": {
+                "parts": [
+                    { "text": "<think>Draft reasoning</think>Partial <thi", "thoughtSignature": "sig_healed" },
+                    { "functionCall": { "id": "call_healed", "name": "cleanup", "args": { "force": true } } }
+                ]
+            }
+        }]
+    });
+    let (provider, sender) = streaming_provider(
+        200,
+        Some("application/json"),
+        vec![Ok(healed_payload.to_string().into_bytes())],
+    );
+    drop(sender);
+    let healed_provider = provider.with_stream_heal_config(StreamHealConfig::default());
+    let (tx, mut rx) = mpsc::channel(32);
+    let reply = healed_provider.stream_turn(first_plan(), tx).await.unwrap();
+    let mut events = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        events.push(ev);
+    }
+    assert_eq!(reply.finish_reason, ProviderFinishReason::Error);
+    assert_eq!(reply.tool_calls, [] as [oms_contracts::ToolCallSpec; 0]);
+    assert_eq!(reply.replay_attachments, [] as [ReplayAttachment; 0]);
+    assert_eq!(
+        reply.assistant_content,
+        vec![
+            ContentBlock::Reasoning {
+                text: "Draft reasoning".to_owned(),
+                signature: None,
+            },
+            ContentBlock::Text {
+                text: "Partial <thi".to_owned(),
+            },
+        ]
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|ev| matches!(ev, ProviderEvent::ToolCallProposed(_)))
+    );
 }

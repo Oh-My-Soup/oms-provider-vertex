@@ -1,7 +1,9 @@
 //! Finish-reason classification and token-usage parsing for Vertex AI Gemini responses.
 
-use oms_contracts::{ProviderFinishReason, TokenUsage};
+use oms_contracts::{ContentBlock, ProviderFinishReason, TokenUsage};
 use serde_json::Value;
+
+use super::pieces::{PartState, join_pieces};
 
 pub(super) fn is_safety_or_refusal_finish_reason(reason: &str) -> bool {
     matches!(
@@ -65,6 +67,33 @@ pub(super) fn determine_finish_reason(
         // means that the reply was broken off.
         Some(_) => ProviderFinishReason::Error,
     }
+}
+
+/// Retain arrived text and unsigned reasoning for a broken-off reply while dropping any
+/// `functionCall` parts and replay signatures.
+pub(super) fn collect_aborted_assistant_content(parts: Vec<PartState>) -> Vec<ContentBlock> {
+    let mut assistant_content = Vec::new();
+    for part in parts {
+        match part {
+            PartState::Text { pieces } => {
+                let text = join_pieces(&pieces);
+                if !text.is_empty() {
+                    assistant_content.push(ContentBlock::Text { text });
+                }
+            }
+            PartState::Thought { pieces, .. } => {
+                let text = join_pieces(&pieces);
+                if !text.is_empty() {
+                    assistant_content.push(ContentBlock::Reasoning {
+                        text,
+                        signature: None,
+                    });
+                }
+            }
+            PartState::FunctionCall { .. } => {}
+        }
+    }
+    assistant_content
 }
 
 pub(super) fn parse_usage_metadata(val: &Value) -> Option<TokenUsage> {
