@@ -2,14 +2,19 @@
 //! subprocess runner for [`super::VertexAuthChain`].
 
 use std::{
-    borrow::Cow, collections::BTreeMap, fmt, net::IpAddr, path::PathBuf, process::Stdio,
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    path::PathBuf,
+    process::Stdio,
     time::Duration,
 };
 
 use async_trait::async_trait;
 use oms_provider_support::scrub_error_message;
 use tokio::io::{AsyncRead, AsyncReadExt as _};
-use url::Url;
+use url::{Host, Url};
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 use crate::error::VertexError;
@@ -182,43 +187,25 @@ pub trait VertexAuthTransport: Send + Sync {
 }
 
 /// Production `reqwest` transport enforcing `reqwest::redirect::Policy::none()`
-/// (`RedirectPolicy::DenyAll`) and `no_proxy()` on link-local/loopback endpoints.
-#[derive(Clone)]
-pub struct ReqwestVertexAuthTransport {
-    public_client: reqwest::Client,
-    local_client: reqwest::Client,
-}
+/// (`RedirectPolicy::DenyAll`), DNS address validation and pinning, and `no_proxy()` for every
+/// authentication request.
+#[derive(Clone, Copy, Default)]
+pub struct ReqwestVertexAuthTransport;
 
 impl fmt::Debug for ReqwestVertexAuthTransport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ReqwestVertexAuthTransport")
             .field("redirect_policy", &"deny_all")
+            .field("proxy_policy", &"disabled")
+            .field("dns_policy", &"validated_and_pinned")
             .finish()
     }
 }
 
 impl ReqwestVertexAuthTransport {
-    /// Construct a new [`ReqwestVertexAuthTransport`] with redirects strictly disabled.
-    pub fn new() -> Result<Self, VertexError> {
-        let public_client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|err| {
-                VertexError::Auth(format!("failed constructing GCP auth HTTP client: {err}"))
-            })?;
-        let local_client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .build()
-            .map_err(|err| {
-                VertexError::Auth(format!(
-                    "failed constructing GCP metadata/local HTTP client: {err}"
-                ))
-            })?;
-        Ok(Self {
-            public_client,
-            local_client,
-        })
+    /// Construct a new [`ReqwestVertexAuthTransport`].
+    pub const fn new() -> Result<Self, VertexError> {
+        Ok(Self)
     }
 }
 
@@ -258,6 +245,118 @@ pub(super) fn is_local_or_gce_metadata_host(url: &Url) -> bool {
     }
 }
 
+const MAX_RESOLVED_ADDRESSES: usize = 32;
+const GCE_METADATA_ADDRESS: Ipv4Addr = Ipv4Addr::new(169, 254, 169, 254);
+
+async fn resolve_pinned_addrs(url: &Url) -> Result<Vec<SocketAddr>, VertexError> {
+    let host = url
+        .host_str()
+        .ok_or_else(|| VertexError::Auth("GCP auth URL must include a host".to_owned()))?;
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| VertexError::Auth("GCP auth URL is missing a resolvable port".to_owned()))?;
+    let addrs = if let Ok(ip) = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<IpAddr>()
+    {
+        vec![SocketAddr::new(ip, port)]
+    } else {
+        tokio::net::lookup_host((host, port))
+            .await
+            .map_err(|error| {
+                VertexError::Auth(format!(
+                    "failed resolving GCP auth endpoint `{host}`: {error}"
+                ))
+            })?
+            .collect()
+    };
+    validate_resolved_addrs(host, addrs)
+}
+
+fn validate_resolved_addrs(
+    host: &str,
+    addrs: Vec<SocketAddr>,
+) -> Result<Vec<SocketAddr>, VertexError> {
+    let normalized = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    let explicit_loopback = normalized == "localhost"
+        || normalized
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    let explicit_metadata = normalized == "metadata.google.internal"
+        || normalized
+            .parse::<Ipv4Addr>()
+            .is_ok_and(|ip| ip == GCE_METADATA_ADDRESS);
+    let unique: BTreeSet<_> = addrs.into_iter().collect();
+    if unique.is_empty() {
+        return Err(VertexError::Auth(format!(
+            "GCP auth endpoint `{host}` resolved to no addresses"
+        )));
+    }
+    if unique.len() > MAX_RESOLVED_ADDRESSES {
+        return Err(VertexError::Auth(format!(
+            "GCP auth endpoint `{host}` resolved to more than {MAX_RESOLVED_ADDRESSES} addresses"
+        )));
+    }
+    for addr in &unique {
+        let allowed = if explicit_loopback {
+            addr.ip().is_loopback()
+        } else if explicit_metadata {
+            addr.ip() == IpAddr::V4(GCE_METADATA_ADDRESS)
+        } else {
+            is_public_ip(addr.ip())
+        };
+        if !allowed {
+            return Err(VertexError::Auth(format!(
+                "GCP auth endpoint `{host}` resolved to disallowed address {}",
+                addr.ip()
+            )));
+        }
+    }
+    Ok(unique.into_iter().collect())
+}
+
+fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => is_public_ipv4(ip),
+        IpAddr::V6(ip) => is_public_ipv6(ip),
+    }
+}
+
+fn is_public_ipv4(ip: Ipv4Addr) -> bool {
+    let [first, second, third, _] = ip.octets();
+    !(first == 0
+        || first == 10
+        || first == 127
+        || (first == 100 && (64..=127).contains(&second))
+        || (first == 169 && second == 254)
+        || (first == 172 && (16..=31).contains(&second))
+        || (first == 192 && second == 0 && third == 0)
+        || (first == 192 && second == 0 && third == 2)
+        || (first == 192 && second == 168)
+        || (first == 198 && (second == 18 || second == 19))
+        || (first == 198 && second == 51 && third == 100)
+        || (first == 203 && second == 0 && third == 113)
+        || first >= 224)
+}
+
+fn is_public_ipv6(ip: Ipv6Addr) -> bool {
+    if let Some(mapped) = ip.to_ipv4_mapped() {
+        return is_public_ipv4(mapped);
+    }
+    let segments = ip.segments();
+    if !(0x2000..=0x3fff).contains(&segments[0]) {
+        return false;
+    }
+    !(segments[0] == 0x2001
+        && (segments[1] == 0x0db8
+            || segments[1] == 0x0002
+            || (0x0010..=0x002f).contains(&segments[1])))
+}
+
 #[async_trait]
 impl VertexAuthTransport for ReqwestVertexAuthTransport {
     async fn send(
@@ -283,11 +382,23 @@ impl VertexAuthTransport for ReqwestVertexAuthTransport {
             ));
         }
 
-        let client = if is_local_or_gce_metadata_host(&parsed) {
-            &self.local_client
-        } else {
-            &self.public_client
-        };
+        let pinned_addrs = resolve_pinned_addrs(&parsed).await?;
+        let mut client_builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy();
+        if let Host::Domain(domain) = parsed
+            .host()
+            .ok_or_else(|| VertexError::Auth("GCP auth URL must include a host".to_owned()))?
+        {
+            client_builder = client_builder.resolve_to_addrs(domain, &pinned_addrs);
+        }
+        let client = client_builder.build().map_err(|err| {
+            VertexError::Auth(format!(
+                "failed constructing pinned GCP auth HTTP client: {err}"
+            ))
+        })?;
+
+        let client = &client;
         let method = reqwest::Method::from_bytes(req.method.trim().as_bytes()).map_err(|err| {
             VertexError::Auth(format!(
                 "invalid GCP auth HTTP method `{}`: {err}",
@@ -447,8 +558,37 @@ impl VertexCommandRunner for ProcessCommandRunner {
     }
 }
 
+const SAFE_GCLOUD_ENV_VARS: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USERPROFILE",
+    "SYSTEMROOT",
+    "WINDIR",
+    "PATHEXT",
+    "COMSPEC",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "CLOUDSDK_CONFIG",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+];
+
+fn configure_gcloud_environment(cmd: &mut tokio::process::Command) {
+    cmd.env_clear();
+    for key in SAFE_GCLOUD_ENV_VARS {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
+    cmd.env("CLOUDSDK_CORE_DISABLE_PROMPTS", "1");
+    cmd.env("CLOUDSDK_CORE_DISABLE_USAGE_REPORTING", "true");
+}
+
 fn build_direct_command(program: &str, args: &[&str]) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new(program);
+    configure_gcloud_environment(&mut cmd);
     cmd.args(args);
     cmd.stdin(Stdio::null());
     cmd.stdout(Stdio::piped());
@@ -525,7 +665,10 @@ async fn read_bounded_pipe(
 
 #[cfg(test)]
 mod tests {
-    use super::{should_try_windows_gcloud_fallback, windows_gcloud_fallback_program};
+    use super::{
+        should_try_windows_gcloud_fallback, validate_resolved_addrs,
+        windows_gcloud_fallback_program,
+    };
 
     #[test]
     fn windows_gcloud_fallback_resolves_cmd_entrypoint_and_triggers_on_expected_spawn_errors() {
@@ -561,5 +704,38 @@ mod tests {
             std::io::ErrorKind::TimedOut,
             "timed out",
         )));
+    }
+
+    #[test]
+    fn auth_address_validation_rejects_mixed_public_and_private_dns_answers() {
+        let result = validate_resolved_addrs(
+            "oauth2.googleapis.com",
+            vec![
+                "142.250.72.10:443".parse().unwrap(),
+                "10.0.0.8:443".parse().unwrap(),
+            ],
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn auth_address_validation_allows_only_explicit_loopback_and_metadata_targets() {
+        assert!(
+            validate_resolved_addrs("127.0.0.1", vec!["127.0.0.1:8080".parse().unwrap()]).is_ok()
+        );
+        assert!(
+            validate_resolved_addrs(
+                "metadata.google.internal",
+                vec!["169.254.169.254:80".parse().unwrap()]
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_resolved_addrs(
+                "oauth2.googleapis.com",
+                vec!["169.254.169.254:443".parse().unwrap()]
+            )
+            .is_err()
+        );
     }
 }

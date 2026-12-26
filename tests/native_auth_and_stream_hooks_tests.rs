@@ -2098,6 +2098,53 @@ async fn process_command_runner_enforces_bounded_timeout_on_stalled_gcloud_subpr
     assert!(err.to_string().contains("timed out"));
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn process_command_runner_passes_only_the_explicit_gcloud_environment_allowlist() {
+    let output = ProcessCommandRunner
+        .run("/usr/bin/env", &[], Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert!(output.success);
+    for line in output.stdout.lines() {
+        let key = line.split_once('=').map_or(line, |(key, _)| key);
+        assert!(
+            matches!(
+                key,
+                "PATH"
+                    | "HOME"
+                    | "USERPROFILE"
+                    | "SYSTEMROOT"
+                    | "WINDIR"
+                    | "PATHEXT"
+                    | "COMSPEC"
+                    | "TMPDIR"
+                    | "TEMP"
+                    | "TMP"
+                    | "CLOUDSDK_CONFIG"
+                    | "SSL_CERT_FILE"
+                    | "SSL_CERT_DIR"
+                    | "REQUESTS_CA_BUNDLE"
+                    | "CLOUDSDK_CORE_DISABLE_PROMPTS"
+                    | "CLOUDSDK_CORE_DISABLE_USAGE_REPORTING"
+            ),
+            "unexpected ambient variable inherited by gcloud: {key}"
+        );
+    }
+    assert!(
+        output
+            .stdout
+            .lines()
+            .any(|line| line == "CLOUDSDK_CORE_DISABLE_PROMPTS=1")
+    );
+    assert!(
+        output
+            .stdout
+            .lines()
+            .any(|line| line == "CLOUDSDK_CORE_DISABLE_USAGE_REPORTING=true")
+    );
+}
+
 #[tokio::test]
 async fn oauth_token_uri_rejects_arbitrary_google_api_paths_queries_and_non_default_ports() {
     let rsa_material = generated_rsa_keypair();
