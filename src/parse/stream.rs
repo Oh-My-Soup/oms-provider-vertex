@@ -153,17 +153,9 @@ impl VertexSseParser {
             }
         }
 
-        if !self.acc.seen_any_chunk {
+        if !self.acc.has_end_marker() {
             return Err(StreamFinishError::PrematureEof(
-                VertexError::MalformedResponse(
-                    "Google Vertex AI SSE stream contained zero response chunks".to_owned(),
-                ),
-            ));
-        }
-
-        if !self.done && !self.acc.has_end_marker() {
-            return Err(StreamFinishError::PrematureEof(
-                VertexError::MalformedResponse(
+                VertexError::IncompleteResponse(
                     "Google Vertex AI SSE stream ended before `finishReason`, so the reply is incomplete"
                         .to_owned(),
                 ),
