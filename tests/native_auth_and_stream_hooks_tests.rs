@@ -3822,13 +3822,13 @@ async fn stream_markup_healer_does_not_attach_earlier_buffered_signature_onto_un
         json!({
             "responseId": "vtx_buf_whole_then_unsigned",
             "candidates": [{
-                "content": { "role": "model", "parts": [{ "text": "Partial <thi", "thoughtSignature": "SIG_WHOLE" }] }
+                "content": { "role": "model", "parts": [{ "text": "Partial <|sta", "thoughtSignature": "SIG_WHOLE" }] }
             }]
         }),
         json!({
             "responseId": "vtx_buf_whole_then_unsigned",
             "candidates": [{
-                "content": { "role": "model", "parts": [{ "text": "n" }] },
+                "content": { "role": "model", "parts": [{ "text": "r" }] },
                 "finishReason": "STOP"
             }]
         }),
@@ -3841,7 +3841,7 @@ async fn stream_markup_healer_does_not_attach_earlier_buffered_signature_onto_un
     );
     assert_eq!(
         signed_split_unsigned.parts[0].text.as_deref(),
-        Some("Partial <thin")
+        Some("Partial <|star")
     );
     assert_eq!(
         signed_split_unsigned.parts[0].segments,
@@ -3851,7 +3851,7 @@ async fn stream_markup_healer_does_not_attach_earlier_buffered_signature_onto_un
                 thought_signature: Some("SIG_WHOLE".to_owned()),
             },
             VertexSignedSegment {
-                text: "<thin".to_owned(),
+                text: "<|star".to_owned(),
                 thought_signature: None,
             },
         ]
@@ -3860,7 +3860,7 @@ async fn stream_markup_healer_does_not_attach_earlier_buffered_signature_onto_un
         replayed_split_unsigned,
         json!([
             { "text": "Partial ", "thoughtSignature": "SIG_WHOLE" },
-            { "text": "<thin" }
+            { "text": "<|star" }
         ])
     );
 
