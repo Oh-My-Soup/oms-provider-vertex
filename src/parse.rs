@@ -2,10 +2,10 @@
 //! verbatim `thoughtSignature` capture, safety/recitation/prohibited-content isolation,
 //! `usageMetadata` extraction, and RFC-0001 B4 explicit/positional function-call correlation.
 
-mod finish;
 mod hooks;
 mod pieces;
 mod stream;
+mod usage;
 
 use std::collections::HashMap;
 
@@ -23,24 +23,21 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 pub(crate) use self::stream::StreamFinishError;
-use self::{
-    finish::{
-        aborted_finish_reason, collect_aborted_assistant_content, determine_finish_reason,
-        is_malformed_finish_reason, is_safety_or_refusal_finish_reason, parse_usage_metadata,
-    },
-    hooks::{StreamHookState, emit_healed_flush, flush_healer_into_parts, ingest_healed_text_part},
-    pieces::{
-        ExplicitIdField, PartState, ThoughtOrigin, append_same_chunk_text_tail, append_text_part,
-        append_thought_part, join_pieces, pieces_to_segments,
-    },
-    stream::sse_limit_error,
-};
 pub use self::{
     hooks::VertexStreamHooks,
     stream::{
         VertexSseParser, parse_vertex_chunks, parse_vertex_chunks_with_hooks, parse_vertex_stream,
         parse_vertex_stream_with_hooks,
     },
+};
+use self::{
+    hooks::{StreamHookState, emit_healed_flush, flush_healer_into_parts, ingest_healed_text_part},
+    pieces::{
+        ExplicitIdField, PartState, ThoughtOrigin, append_same_chunk_text_tail, append_text_part,
+        append_thought_part, replay_segments,
+    },
+    stream::sse_limit_error,
+    usage::parse_usage_metadata,
 };
 use crate::{
     config::{LogicalCallIdAllocator, PROVIDER_MODULE_ID},
@@ -51,6 +48,105 @@ use crate::{
         store_verified_payload,
     },
 };
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum VertexFinishReason {
+    Stop,
+    MaxTokens,
+    Continuation,
+    Safety(String),
+    Malformed(String),
+    BrokenOff(String),
+}
+
+impl VertexFinishReason {
+    fn parse(reason: &str) -> Option<Self> {
+        let reason = reason.trim();
+        if reason.is_empty() || reason == "FINISH_REASON_UNSPECIFIED" {
+            return None;
+        }
+        Some(match reason {
+            "STOP" => Self::Stop,
+            "MAX_TOKENS" => Self::MaxTokens,
+            "CONTINUATION" => Self::Continuation,
+            "MALFORMED_FUNCTION_CALL" | "MALFORMED_RESPONSE" | "UNEXPECTED_TOOL_CALL" => {
+                Self::Malformed(reason.to_owned())
+            }
+            "SAFETY"
+            | "RECITATION"
+            | "PROHIBITED_CONTENT"
+            | "BLOCKLIST"
+            | "SPII"
+            | "MODEL_ARMOR"
+            | "IMAGE_SAFETY"
+            | "IMAGE_RECITATION"
+            | "IMAGE_PROHIBITED_CONTENT" => Self::Safety(reason.to_owned()),
+            _ => Self::BrokenOff(reason.to_owned()),
+        })
+    }
+
+    fn provider_code(&self) -> &str {
+        match self {
+            Self::Stop => "STOP",
+            Self::MaxTokens => "MAX_TOKENS",
+            Self::Continuation => "CONTINUATION",
+            Self::Safety(reason) | Self::Malformed(reason) | Self::BrokenOff(reason) => reason,
+        }
+    }
+
+    const fn is_refusal(&self) -> bool {
+        matches!(self, Self::Safety(_) | Self::Malformed(_))
+    }
+
+    const fn is_broken_off(&self) -> bool {
+        matches!(self, Self::BrokenOff(_))
+    }
+
+    const fn provider_finish_reason(&self, has_host_tool_calls: bool) -> ProviderFinishReason {
+        match self {
+            Self::Safety(_) => ProviderFinishReason::ContentFilter,
+            Self::Malformed(_) | Self::BrokenOff(_) => ProviderFinishReason::Error,
+            Self::MaxTokens | Self::Continuation if !has_host_tool_calls => {
+                ProviderFinishReason::Length
+            }
+            Self::Stop | Self::MaxTokens | Self::Continuation if has_host_tool_calls => {
+                ProviderFinishReason::ToolCalls
+            }
+            Self::Stop => ProviderFinishReason::Stop,
+            Self::MaxTokens | Self::Continuation => ProviderFinishReason::Length,
+        }
+    }
+}
+
+fn determine_finish_reason(
+    has_host_tool_calls: bool,
+    finish_reason: &VertexFinishReason,
+) -> ProviderFinishReason {
+    finish_reason.provider_finish_reason(has_host_tool_calls)
+}
+
+fn collect_aborted_assistant_content(parts: Vec<PartState>) -> Vec<ContentBlock> {
+    let mut assistant_content = Vec::new();
+    for part in parts {
+        match part {
+            PartState::Text { text, .. } => {
+                if !text.is_empty() {
+                    assistant_content.push(ContentBlock::Text { text });
+                }
+            }
+            PartState::Thought { text, .. } => {
+                if !text.is_empty() {
+                    assistant_content.push(ContentBlock::Reasoning {
+                        text,
+                        signature: None,
+                    });
+                }
+            }
+            PartState::FunctionCall { .. } => {}
+        }
+    }
+    assistant_content
+}
 
 /// Contextual metadata needed to mint durable [`oms_contracts::ReplayAttachment`]s during Vertex
 /// response parsing.
@@ -67,7 +163,7 @@ pub struct ParseContext {
 struct StreamAccumulator {
     acknowledged: bool,
     response_id: Option<String>,
-    finish_reason: Option<String>,
+    finish_reason: Option<VertexFinishReason>,
     prompt_block_reason: Option<String>,
     prompt_block_message: Option<String>,
     usage: Option<TokenUsage>,
@@ -111,6 +207,37 @@ async fn process_sse_data(
     })?;
     ingest_chunk(acc, &chunk, ctx, id_alloc, gate).await?;
     Ok(false)
+}
+
+fn chunk_has_end_marker(chunk: &Value) -> bool {
+    let prompt_blocked = chunk
+        .pointer("/promptFeedback/blockReason")
+        .and_then(Value::as_str)
+        .is_some_and(|reason| !reason.trim().is_empty() && reason != "BLOCK_REASON_UNSPECIFIED");
+    prompt_blocked
+        || chunk
+            .pointer("/candidates/0/finishReason")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|reason| !reason.is_empty() && reason != "FINISH_REASON_UNSPECIFIED")
+}
+
+fn json_payload_has_end_marker(payload: &Value) -> bool {
+    match payload {
+        Value::Object(_) => chunk_has_end_marker(payload),
+        Value::Array(chunks) => chunks.iter().any(chunk_has_end_marker),
+        _ => false,
+    }
+}
+
+fn json_payload_has_error(payload: &Value) -> bool {
+    match payload {
+        Value::Object(_) => payload.get("error").is_some_and(|error| !error.is_null()),
+        Value::Array(chunks) => chunks
+            .iter()
+            .any(|chunk| chunk.get("error").is_some_and(|error| !error.is_null())),
+        _ => false,
+    }
 }
 
 /// Parse a non-streaming Vertex AI Gemini JSON response (single object or JSON chunk array).
@@ -161,6 +288,16 @@ pub(crate) async fn parse_vertex_body_with_gate(
     let payload: Value = serde_json::from_slice(json_bytes).map_err(|error| {
         VertexError::MalformedResponse(format!("invalid Vertex JSON response body: {error}"))
     })?;
+
+    if matches!(payload, Value::Object(_) | Value::Array(_))
+        && !json_payload_has_end_marker(&payload)
+        && !json_payload_has_error(&payload)
+    {
+        return Err(VertexError::IncompleteResponse(
+            "Vertex AI JSON response ended before `finishReason`, so the reply is incomplete"
+                .to_owned(),
+        ));
+    }
 
     let mut acc = StreamAccumulator::with_hooks(hooks);
     match &payload {
@@ -250,16 +387,16 @@ async fn ingest_chunk(
             .pointer("/content/parts")
             .and_then(Value::as_array)
         {
-            for (part_idx, part) in parts_arr.iter().enumerate() {
-                ingest_part(acc, part, part_idx == 0, id_alloc, gate).await?;
+            for (part_index, part) in parts_arr.iter().enumerate() {
+                ingest_part(acc, part, part_index == 0, id_alloc, gate).await?;
             }
         }
         if let Some(reason) = candidate
             .get("finishReason")
             .and_then(Value::as_str)
-            .filter(|reason| !reason.trim().is_empty() && *reason != "FINISH_REASON_UNSPECIFIED")
+            .and_then(VertexFinishReason::parse)
         {
-            acc.finish_reason = Some(reason.to_owned());
+            acc.finish_reason = Some(reason);
         }
     }
 
@@ -269,7 +406,7 @@ async fn ingest_chunk(
 async fn ingest_part(
     acc: &mut StreamAccumulator,
     part: &Value,
-    allow_coalesce: bool,
+    continues_streamed_part: bool,
     id_alloc: &LogicalCallIdAllocator,
     gate: &mut EventGate<'_>,
 ) -> Result<(), VertexError> {
@@ -344,19 +481,14 @@ async fn ingest_part(
             .await?;
         }
 
-        append_thought_part(
-            &mut acc.parts,
-            piece,
-            thought_sig,
-            ThoughtOrigin::Native,
-            allow_coalesce,
-        );
+        append_thought_part(&mut acc.parts, piece, thought_sig, ThoughtOrigin::Native);
         return Ok(());
     }
 
     if let Some(piece) = part.get("text").and_then(Value::as_str) {
         if acc.hooks.has_healer() {
-            return ingest_healed_text_part(acc, piece, thought_sig, allow_coalesce, gate).await;
+            return ingest_healed_text_part(acc, piece, thought_sig, continues_streamed_part, gate)
+                .await;
         }
 
         if !piece.is_empty() {
@@ -368,10 +500,43 @@ async fn ingest_part(
             )
             .await?;
         }
-        append_text_part(&mut acc.parts, piece, thought_sig, allow_coalesce);
+        append_text_part(&mut acc.parts, piece, thought_sig);
     }
 
     Ok(())
+}
+
+async fn complete_without_tools(
+    response_id: Option<String>,
+    assistant_content: Vec<ContentBlock>,
+    finish_reason: ProviderFinishReason,
+    usage: TokenUsage,
+    has_usage: bool,
+    diagnostic: (String, String),
+    gate: &mut EventGate<'_>,
+) -> Result<ProviderTurnResult, VertexError> {
+    send_gate_event(
+        gate,
+        ProviderEvent::RefusalDiagnostic {
+            message: diagnostic.0,
+            provider_code: Some(diagnostic.1),
+        },
+    )
+    .await?;
+    if has_usage {
+        send_gate_event(gate, ProviderEvent::UsageUpdate(usage)).await?;
+    }
+    let result = ProviderTurnResult {
+        response_id,
+        assistant_content,
+        tool_calls: Vec::new(),
+        finish_reason,
+        usage,
+        replay_attachments: Vec::new(),
+        continuation: None,
+    };
+    send_gate_event(gate, ProviderEvent::Completed(result.clone())).await?;
+    Ok(result)
 }
 
 async fn finalize_turn(
@@ -384,8 +549,8 @@ async fn finalize_turn(
     let has_usage = acc.usage.is_some();
 
     // Safety / Recitation / Prohibited Content / Prompt-Block Isolation:
-    if let Some(ref block_reason) = acc.prompt_block_reason {
-        let msg = acc
+    if let Some(block_reason) = &acc.prompt_block_reason {
+        let message = acc
             .prompt_block_message
             .as_deref()
             .map(str::trim)
@@ -394,65 +559,35 @@ async fn finalize_turn(
                 || format!("Vertex prompt blocked by safety filter ({block_reason})"),
                 |detail| format!("Vertex prompt blocked ({block_reason}): {detail}"),
             );
-
-        send_gate_event(
-            gate,
-            ProviderEvent::RefusalDiagnostic {
-                message: msg,
-                provider_code: Some(block_reason.clone()),
-            },
-        )
-        .await?;
-        if has_usage {
-            send_gate_event(gate, ProviderEvent::UsageUpdate(usage)).await?;
-        }
-
-        let result = ProviderTurnResult {
-            response_id: acc.response_id,
-            assistant_content: Vec::new(),
-            tool_calls: Vec::new(),
-            finish_reason: ProviderFinishReason::ContentFilter,
+        return complete_without_tools(
+            acc.response_id,
+            Vec::new(),
+            ProviderFinishReason::ContentFilter,
             usage,
-            replay_attachments: Vec::new(),
-            continuation: None,
-        };
-        send_gate_event(gate, ProviderEvent::Completed(result.clone())).await?;
-        return Ok(result);
+            has_usage,
+            (message, block_reason.clone()),
+            gate,
+        )
+        .await;
     }
 
-    if let Some(ref reason) = acc.finish_reason {
-        if is_safety_or_refusal_finish_reason(reason) {
-            let msg = format!("Vertex response isolated due to finishReason={reason}");
-            send_gate_event(
-                gate,
-                ProviderEvent::RefusalDiagnostic {
-                    message: msg,
-                    provider_code: Some(reason.clone()),
-                },
-            )
-            .await?;
-            if has_usage {
-                send_gate_event(gate, ProviderEvent::UsageUpdate(usage)).await?;
-            }
-
-            let finish_reason = if is_malformed_finish_reason(reason) {
-                ProviderFinishReason::Error
-            } else {
-                ProviderFinishReason::ContentFilter
-            };
-
-            let result = ProviderTurnResult {
-                response_id: acc.response_id,
-                assistant_content: Vec::new(),
-                tool_calls: Vec::new(),
-                finish_reason,
-                usage,
-                replay_attachments: Vec::new(),
-                continuation: None,
-            };
-            send_gate_event(gate, ProviderEvent::Completed(result.clone())).await?;
-            return Ok(result);
-        }
+    if let Some(reason) = acc
+        .finish_reason
+        .as_ref()
+        .filter(|reason| reason.is_refusal())
+    {
+        let provider_code = reason.provider_code().to_owned();
+        let message = format!("Vertex response isolated due to finishReason={provider_code}");
+        return complete_without_tools(
+            acc.response_id,
+            Vec::new(),
+            reason.provider_finish_reason(false),
+            usage,
+            has_usage,
+            (message, provider_code),
+            gate,
+        )
+        .await;
     }
 
     // Flush optional StreamMarkupHealer & ThinkingLoopDetector hooks on clean EOF.
@@ -460,36 +595,33 @@ async fn finalize_turn(
         emit_healed_flush(&mut acc, tail, gate).await?;
     } else {
         for pending_sig in acc.hooks.drain_pending_text_signatures() {
-            append_text_part(
-                &mut acc.parts,
-                "",
-                Some(pending_sig.signature),
-                pending_sig.allow_coalesce,
-            );
+            append_text_part(&mut acc.parts, "", Some(pending_sig.signature));
         }
     }
 
     // A reply that was broken off (e.g. `OTHER`, `LANGUAGE`, `TOO_MANY_TOOL_CALLS`)
     // keeps arrived text and unsigned reasoning, but never proposes or executes tool calls
     // or produces replay attachments.
-    if let Some(finish_reason) = aborted_finish_reason(acc.finish_reason.as_deref()) {
+    if let Some(reason) = acc
+        .finish_reason
+        .as_ref()
+        .filter(|reason| reason.is_broken_off())
+    {
+        let provider_code = reason.provider_code().to_owned();
         let assistant_content = collect_aborted_assistant_content(acc.parts);
-
-        if has_usage {
-            send_gate_event(gate, ProviderEvent::UsageUpdate(usage)).await?;
-        }
-
-        let result = ProviderTurnResult {
-            response_id: acc.response_id,
+        return complete_without_tools(
+            acc.response_id,
             assistant_content,
-            tool_calls: Vec::new(),
-            finish_reason,
+            ProviderFinishReason::Error,
             usage,
-            replay_attachments: Vec::new(),
-            continuation: None,
-        };
-        send_gate_event(gate, ProviderEvent::Completed(result.clone())).await?;
-        return Ok(result);
+            has_usage,
+            (
+                format!("Vertex response ended early with finishReason={provider_code}"),
+                provider_code,
+            ),
+            gate,
+        )
+        .await;
     }
 
     // RFC-0001 B4: Validate all `functionCall` parts BEFORE emitting ToolCallProposed / Completed.
@@ -504,19 +636,18 @@ async fn finalize_turn(
     let mut part_index = 0usize;
     for part in acc.parts {
         let is_sent_back = match part {
-            PartState::Thought { pieces, .. } => {
-                let text = join_pieces(&pieces);
-                let first_sig = pieces
+            PartState::Thought { text, segments, .. } => {
+                let first_sig = segments
                     .iter()
-                    .find_map(|piece| piece.thought_signature.clone());
+                    .find_map(|segment| segment.thought_signature.clone());
                 let has_sig = first_sig.is_some();
-                if let Some(ref sig) = first_sig {
+                if let Some(sig) = &first_sig {
                     signed_parts.push(VertexSignedPartRecord {
                         part_index,
                         kind: VertexSignedPartKind::Thought,
                         thought_signature: sig.clone(),
                         text: Some(text.clone()),
-                        segments: pieces_to_segments(&pieces),
+                        segments: replay_segments(segments),
                         tool_name: None,
                         provider_call_id: None,
                         logical_call_id: None,
@@ -531,19 +662,18 @@ async fn finalize_turn(
                 has_sig
             }
 
-            PartState::Text { pieces } => {
-                let text = join_pieces(&pieces);
-                let first_sig = pieces
+            PartState::Text { text, segments } => {
+                let first_sig = segments
                     .iter()
-                    .find_map(|piece| piece.thought_signature.clone());
+                    .find_map(|segment| segment.thought_signature.clone());
                 let has_sig = first_sig.is_some();
-                if let Some(ref sig) = first_sig {
+                if let Some(sig) = &first_sig {
                     signed_parts.push(VertexSignedPartRecord {
                         part_index,
                         kind: VertexSignedPartKind::Text,
                         thought_signature: sig.clone(),
                         text: Some(text.clone()),
-                        segments: pieces_to_segments(&pieces),
+                        segments: replay_segments(segments),
                         tool_name: None,
                         provider_call_id: None,
                         logical_call_id: None,
@@ -638,7 +768,12 @@ async fn finalize_turn(
         send_gate_event(gate, ProviderEvent::ReplayAttachmentProduced(att.clone())).await?;
     }
 
-    let finish_reason = determine_finish_reason(has_host_tool_calls, acc.finish_reason.as_deref());
+    let typed_finish_reason = acc.finish_reason.as_ref().ok_or_else(|| {
+        VertexError::IncompleteResponse(
+            "Vertex AI response reached finalization without `finishReason`".to_owned(),
+        )
+    })?;
+    let finish_reason = determine_finish_reason(has_host_tool_calls, typed_finish_reason);
 
     let result = ProviderTurnResult {
         response_id: acc.response_id,
@@ -829,4 +964,43 @@ pub(super) async fn send_gate_event(
     gate.send(event)
         .await
         .map_err(|_| VertexError::StreamReceiverClosed)
+}
+
+#[cfg(test)]
+mod finish_tests {
+    use oms_contracts::ProviderFinishReason::{
+        self, ContentFilter, Error, Length, Stop, ToolCalls,
+    };
+
+    use super::{VertexFinishReason, determine_finish_reason};
+
+    #[test]
+    fn determine_finish_reason_gates_tool_calls_on_finish_reason() {
+        let cases: &[(&str, ProviderFinishReason, ProviderFinishReason)] = &[
+            ("STOP", ToolCalls, Stop),
+            ("MAX_TOKENS", ToolCalls, Length),
+            ("CONTINUATION", ToolCalls, Length),
+            ("OTHER", Error, Error),
+            ("LANGUAGE", Error, Error),
+            ("TOO_MANY_TOOL_CALLS", Error, Error),
+            ("UNKNOWN_REASON", Error, Error),
+            ("SAFETY", ContentFilter, ContentFilter),
+            ("RECITATION", ContentFilter, ContentFilter),
+            ("MALFORMED_FUNCTION_CALL", Error, Error),
+            ("UNEXPECTED_TOOL_CALL", Error, Error),
+        ];
+        for &(raw, expected_with_tools, expected_without_tools) in cases {
+            let reason = VertexFinishReason::parse(raw).expect("typed finish reason");
+            assert_eq!(
+                determine_finish_reason(true, &reason),
+                expected_with_tools,
+                "has_host_tool_calls=true finish_reason={raw}"
+            );
+            assert_eq!(
+                determine_finish_reason(false, &reason),
+                expected_without_tools,
+                "has_host_tool_calls=false finish_reason={raw}"
+            );
+        }
+    }
 }

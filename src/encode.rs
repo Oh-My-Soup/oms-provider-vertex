@@ -51,7 +51,7 @@ use crate::{
     replay::{
         ReplayPayloadStore, VertexCallCorrelation, VertexCorrelationPayload,
         VertexSignedBlocksPayload, VertexSignedPartKind, VertexSignedPartRecord,
-        VertexSignedSegment, load_verified_payload,
+        load_verified_payload,
     },
     thinking::resolve_vertex_cache_retention,
 };
@@ -561,7 +561,7 @@ fn encode_model_parts(
         while let Some(record) =
             signed.next_if(|record| record.part_index <= logical_index && is_whole_part(record))
         {
-            push_signed_parts(&mut parts, record);
+            push_signed_parts(&mut parts, record)?;
             logical_index += 1;
         }
 
@@ -570,7 +570,9 @@ fn encode_model_parts(
             .next_if(|record| record.part_index == logical_index)
             .filter(|record| signs_block(record, block));
         match matched {
-            Some(record) if !record.segments.is_empty() => push_signed_parts(&mut parts, record),
+            Some(record) if !record.segments.is_empty() => {
+                push_signed_parts(&mut parts, record)?;
+            }
             Some(record) => {
                 if let Some(fields) = part.as_object_mut() {
                     fields.insert(
@@ -585,7 +587,7 @@ fn encode_model_parts(
         logical_index += 1;
     }
     for record in signed.filter(|record| is_whole_part(record)) {
-        push_signed_parts(&mut parts, record);
+        push_signed_parts(&mut parts, record)?;
     }
     Ok(parts)
 }
@@ -594,21 +596,15 @@ fn encode_model_parts(
 fn is_whole_part(record: &VertexSignedPartRecord) -> bool {
     match record.kind {
         VertexSignedPartKind::Thought => true,
-        VertexSignedPartKind::Text => {
-            if record.segments.is_empty() {
-                record.text.as_deref().is_none_or(str::is_empty)
-            } else {
-                record
-                    .segments
-                    .iter()
-                    .all(|segment| segment.text.is_empty())
-            }
-        }
+        VertexSignedPartKind::Text => record.text.as_deref().is_none_or(str::is_empty),
         VertexSignedPartKind::FunctionCall => false,
     }
 }
 
-fn push_signed_parts(parts: &mut Vec<Value>, record: &VertexSignedPartRecord) {
+fn push_signed_parts(
+    parts: &mut Vec<Value>,
+    record: &VertexSignedPartRecord,
+) -> Result<(), VertexError> {
     if record.segments.is_empty() {
         let text = record.text.as_deref().unwrap_or_default();
         parts.push(wire_part(
@@ -617,14 +613,26 @@ fn push_signed_parts(parts: &mut Vec<Value>, record: &VertexSignedPartRecord) {
             Some(&record.thought_signature),
         ));
     } else {
+        let text = record.text.as_deref().unwrap_or_default();
+        let mut start = 0usize;
         for segment in &record.segments {
+            let end = start.checked_add(segment.byte_len).ok_or_else(|| {
+                VertexError::ReplayIntegrityError("signed segment byte range overflowed".to_owned())
+            })?;
+            let segment_text = text.get(start..end).ok_or_else(|| {
+                VertexError::ReplayIntegrityError(
+                    "signed segment range is not a UTF-8 boundary".to_owned(),
+                )
+            })?;
             parts.push(wire_part(
                 record.kind,
-                &segment.text,
+                segment_text,
                 segment.thought_signature.as_deref(),
             ));
+            start = end;
         }
     }
+    Ok(())
 }
 
 fn wire_part(kind: VertexSignedPartKind, text: &str, signature: Option<&str>) -> Value {
@@ -639,28 +647,52 @@ fn wire_part(kind: VertexSignedPartKind, text: &str, signature: Option<&str>) ->
     Value::Object(part)
 }
 
-fn segments_match_text(segments: &[VertexSignedSegment], expected: &str) -> bool {
-    let mut rest = expected;
-    for segment in segments {
-        let Some(next) = rest.strip_prefix(segment.text.as_str()) else {
-            return false;
-        };
-        rest = next;
+fn validate_signed_record(record: &VertexSignedPartRecord) -> Result<(), VertexError> {
+    if record.thought_signature.is_empty() {
+        return Err(VertexError::ReplayIntegrityError(
+            "signed replay record contains an empty thoughtSignature".to_owned(),
+        ));
     }
-    rest.is_empty()
+    if record.kind == VertexSignedPartKind::FunctionCall {
+        if !record.segments.is_empty() || record.text.is_some() {
+            return Err(VertexError::ReplayIntegrityError(
+                "functionCall signed replay record contains text segments".to_owned(),
+            ));
+        }
+        return Ok(());
+    }
+
+    let text = record.text.as_deref().ok_or_else(|| {
+        VertexError::ReplayIntegrityError(
+            "text/thought signed replay record is missing its text".to_owned(),
+        )
+    })?;
+    let mut end = 0usize;
+    for segment in &record.segments {
+        end = end.checked_add(segment.byte_len).ok_or_else(|| {
+            VertexError::ReplayIntegrityError(
+                "signed replay segment byte lengths overflow usize".to_owned(),
+            )
+        })?;
+        if end > text.len() || !text.is_char_boundary(end) {
+            return Err(VertexError::ReplayIntegrityError(
+                "signed replay segment does not end on a valid UTF-8 boundary".to_owned(),
+            ));
+        }
+    }
+    if !record.segments.is_empty() && end != text.len() {
+        return Err(VertexError::ReplayIntegrityError(
+            "signed replay segment byte lengths do not cover the complete text".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// Whether the signature record was made for `block`.
 fn signs_block(record: &VertexSignedPartRecord, block: &ContentBlock) -> bool {
     match block {
         ContentBlock::Text { text } => {
-            record.kind == VertexSignedPartKind::Text
-                && if record.segments.is_empty() {
-                    record.text.as_deref() == Some(text)
-                } else {
-                    record.text.as_deref().is_none_or(|full| full == text)
-                        && segments_match_text(&record.segments, text)
-                }
+            record.kind == VertexSignedPartKind::Text && record.text.as_deref() == Some(text)
         }
         ContentBlock::ToolCall(_) => record.kind == VertexSignedPartKind::FunctionCall,
         _ => false,
@@ -728,6 +760,9 @@ fn resolve_replay_attachments(
                     })?;
                 if payload.parts.is_empty() {
                     continue;
+                }
+                for record in &payload.parts {
+                    validate_signed_record(record)?;
                 }
                 if let Some(target_idx) =
                     find_reply_index(&plan.messages, &att.covered_entries, payload.turn_id)
@@ -948,4 +983,43 @@ fn encode_ordered_function_responses(
         function_response_parts,
         followup_image_parts,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_signed_record;
+    use crate::replay::{VertexSignedPartKind, VertexSignedPartRecord, VertexSignedSegment};
+
+    #[test]
+    fn signed_replay_segment_lengths_must_cover_utf8_text_exactly() {
+        let record = VertexSignedPartRecord {
+            part_index: 0,
+            kind: VertexSignedPartKind::Text,
+            thought_signature: "sig".to_owned(),
+            text: Some("é".to_owned()),
+            segments: vec![
+                VertexSignedSegment {
+                    byte_len: 1,
+                    thought_signature: Some("sig".to_owned()),
+                },
+                VertexSignedSegment {
+                    byte_len: 1,
+                    thought_signature: None,
+                },
+            ],
+            tool_name: None,
+            provider_call_id: None,
+            logical_call_id: None,
+        };
+        assert!(validate_signed_record(&record).is_err());
+
+        let valid = VertexSignedPartRecord {
+            segments: vec![VertexSignedSegment {
+                byte_len: 2,
+                thought_signature: Some("sig".to_owned()),
+            }],
+            ..record
+        };
+        assert!(validate_signed_record(&valid).is_ok());
+    }
 }

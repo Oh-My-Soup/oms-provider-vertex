@@ -2510,19 +2510,19 @@ async fn stream_markup_healer_preserves_multiple_ordered_thought_signatures_and_
         signed_payload.parts[0].segments,
         vec![
             VertexSignedSegment {
-                text: String::new(),
+                byte_len: 0,
                 thought_signature: Some("SIG_ONE".to_owned()),
             },
             VertexSignedSegment {
-                text: String::new(),
+                byte_len: 0,
                 thought_signature: Some("SIG_TWO".to_owned()),
             },
             VertexSignedSegment {
-                text: "Visible lead".to_owned(),
+                byte_len: 12,
                 thought_signature: Some("SIG_THREE".to_owned()),
             },
             VertexSignedSegment {
-                text: " unsigned tail".to_owned(),
+                byte_len: 14,
                 thought_signature: None,
             },
         ]
@@ -2658,11 +2658,11 @@ async fn stream_markup_healer_preserves_multiple_ordered_thought_signatures_and_
         mid_signed_payload.parts[0].segments,
         vec![
             VertexSignedSegment {
-                text: String::new(),
+                byte_len: 0,
                 thought_signature: Some("SIG_MID_EMPTY".to_owned()),
             },
             VertexSignedSegment {
-                text: "Clean answer".to_owned(),
+                byte_len: 12,
                 thought_signature: Some("SIG_FINAL".to_owned()),
             },
         ]
@@ -2999,11 +2999,11 @@ async fn stream_markup_healer_keeps_earlier_thinking_signature_separate_from_uns
         signed_u.parts[0].segments,
         vec![
             VertexSignedSegment {
-                text: String::new(),
+                byte_len: 0,
                 thought_signature: Some("SIG_THINK".to_owned()),
             },
             VertexSignedSegment {
-                text: "Visible answer".to_owned(),
+                byte_len: 14,
                 thought_signature: None,
             },
         ]
@@ -3106,15 +3106,15 @@ async fn stream_markup_healer_keeps_earlier_thinking_signature_separate_from_uns
         signed_t.parts[0].segments,
         vec![
             VertexSignedSegment {
-                text: String::new(),
+                byte_len: 0,
                 thought_signature: Some("SIG_THINK".to_owned()),
             },
             VertexSignedSegment {
-                text: "Visible answer".to_owned(),
+                byte_len: 14,
                 thought_signature: None,
             },
             VertexSignedSegment {
-                text: String::new(),
+                byte_len: 0,
                 thought_signature: Some("SIG_NEXT".to_owned()),
             },
         ]
@@ -3458,11 +3458,11 @@ async fn stream_markup_healer_does_not_attach_earlier_thinking_signature_onto_su
         signed_eof.parts[0].segments,
         vec![
             VertexSignedSegment {
-                text: String::new(),
+                byte_len: 0,
                 thought_signature: Some("SIG_THINK".to_owned()),
             },
             VertexSignedSegment {
-                text: "<thi".to_owned(),
+                byte_len: 4,
                 thought_signature: None,
             },
         ]
@@ -3506,11 +3506,11 @@ async fn stream_markup_healer_does_not_attach_earlier_thinking_signature_onto_su
         signed_fc.parts[0].segments,
         vec![
             VertexSignedSegment {
-                text: String::new(),
+                byte_len: 0,
                 thought_signature: Some("SIG_THINK_FC".to_owned()),
             },
             VertexSignedSegment {
-                text: "<".to_owned(),
+                byte_len: 1,
                 thought_signature: None,
             },
         ]
@@ -3555,11 +3555,11 @@ async fn stream_markup_healer_does_not_attach_earlier_thinking_signature_onto_su
         signed_th.parts[0].segments,
         vec![
             VertexSignedSegment {
-                text: String::new(),
+                byte_len: 0,
                 thought_signature: Some("SIG_THINK_TH".to_owned()),
             },
             VertexSignedSegment {
-                text: "<thi".to_owned(),
+                byte_len: 4,
                 thought_signature: None,
             },
         ]
@@ -3600,11 +3600,11 @@ async fn stream_markup_healer_does_not_attach_earlier_thinking_signature_onto_su
         signed_multi.parts[0].segments,
         vec![
             VertexSignedSegment {
-                text: String::new(),
+                byte_len: 0,
                 thought_signature: Some("SIG_OPEN".to_owned()),
             },
             VertexSignedSegment {
-                text: "<thi".to_owned(),
+                byte_len: 4,
                 thought_signature: None,
             },
         ]
@@ -3723,11 +3723,11 @@ async fn stream_markup_healer_does_not_attach_earlier_buffered_signature_onto_un
         signed_eof.parts[0].segments,
         vec![
             VertexSignedSegment {
-                text: String::new(),
+                byte_len: 0,
                 thought_signature: Some("SIG_1".to_owned()),
             },
             VertexSignedSegment {
-                text: "<thin".to_owned(),
+                byte_len: 5,
                 thought_signature: None,
             },
         ]
@@ -3770,11 +3770,11 @@ async fn stream_markup_healer_does_not_attach_earlier_buffered_signature_onto_un
         signed_fc.parts[0].segments,
         vec![
             VertexSignedSegment {
-                text: String::new(),
+                byte_len: 0,
                 thought_signature: Some("SIG_1_FC".to_owned()),
             },
             VertexSignedSegment {
-                text: "<thin".to_owned(),
+                byte_len: 5,
                 thought_signature: None,
             },
         ]
@@ -3894,11 +3894,11 @@ async fn stream_markup_healer_does_not_attach_earlier_buffered_signature_onto_un
         signed_split_unsigned.parts[0].segments,
         vec![
             VertexSignedSegment {
-                text: "Partial ".to_owned(),
+                byte_len: 8,
                 thought_signature: Some("SIG_WHOLE".to_owned()),
             },
             VertexSignedSegment {
-                text: "<|star".to_owned(),
+                byte_len: 6,
                 thought_signature: None,
             },
         ]
@@ -3939,8 +3939,7 @@ async fn stream_markup_healer_does_not_attach_earlier_buffered_signature_onto_un
 }
 
 #[tokio::test]
-async fn stream_markup_healer_preserves_non_coalescing_part_boundaries_for_stripped_and_buffered_signed_parts()
- {
+async fn stream_markup_healer_preserves_signature_boundaries_for_stripped_and_buffered_parts() {
     let config = VertexGeminiConfig::new(
         "gcp-sig-part-idx",
         VertexLocation::Global,
@@ -4012,8 +4011,7 @@ async fn stream_markup_healer_preserves_non_coalescing_part_boundaries_for_strip
         }
     };
 
-    // Case 1: Signed stripped-markup `part_1` (`part_idx > 0`) must NOT coalesce backwards onto
-    // unsigned `part_0`.
+    // Case 1: A signed stripped-markup part after unsigned text remains a separate wire segment.
     let replayed_stripped = parse_and_replay(vec![json!({
         "responseId": "vtx_part1_stripped",
         "candidates": [{
@@ -4033,8 +4031,8 @@ async fn stream_markup_healer_preserves_non_coalescing_part_boundaries_for_strip
         ])
     );
 
-    // Case 2: Signed buffered `part_1` (`<thi` + SIG_BUF) followed by unsigned visible text in the
-    // next chunk must NOT coalesce SIG_BUF backwards onto `part_0`.
+    // Case 2: A signed buffered part followed by unsigned visible text does not move its
+    // signature onto the earlier unsigned segment.
     let replayed_buffered_visible = parse_and_replay(vec![
         json!({
             "responseId": "vtx_part1_buffered_visible",
@@ -4063,8 +4061,7 @@ async fn stream_markup_healer_preserves_non_coalescing_part_boundaries_for_strip
         ])
     );
 
-    // Case 3: Signed buffered `part_1` (`<thi` + SIG_BUF_EOF) flushed at EOF must remain separate
-    // from unsigned `part_0`.
+    // Case 3: A signed buffered part flushed at EOF remains separate from earlier unsigned text.
     let replayed_buffered_eof = parse_and_replay(vec![json!({
         "responseId": "vtx_part1_buffered_eof",
         "candidates": [{
@@ -4084,8 +4081,8 @@ async fn stream_markup_healer_preserves_non_coalescing_part_boundaries_for_strip
         ])
     );
 
-    // Case 4: Empty thinking block spanning `part_1` (`<think>`) into next chunk (`</think>` +
-    // SIG_EMPTY_THINK) must NOT coalesce SIG_EMPTY_THINK backwards onto unsigned `part_0`.
+    // Case 4: An empty thinking block spanning parts does not move its closing signature onto
+    // earlier unsigned text.
     let replayed_empty_think = parse_and_replay(vec![
         json!({
             "responseId": "vtx_part1_empty_think",

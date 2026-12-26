@@ -2129,16 +2129,21 @@ async fn signed_text_and_thoughts_keep_their_position() {
 }
 
 #[tokio::test]
-async fn a_stream_without_a_finish_reason_is_an_error() {
-    let body = signed_tool_reply(1).replace("\"finishReason\":\"STOP\"", "\"index\":0");
+async fn streams_terminated_by_done_without_a_finish_reason_are_incomplete() {
+    let body = format!(
+        "{}data: [DONE]\n\n",
+        signed_tool_reply(1).replace("\"finishReason\":\"STOP\"", "\"index\":0")
+    );
     let (result, events) =
         run_chunks(200, Some("text/event-stream"), vec![Ok(body.into_bytes())]).await;
-    let error = result.unwrap_err().to_string();
-    assert!(error.contains("ended before `finishReason`"), "{error}");
+    let error = result.expect_err("missing finishReason must fail");
+    assert!(matches!(&error, VertexError::IncompleteResponse(_)));
+    assert!(error.to_string().contains("ended before `finishReason`"));
     assert!(!events.iter().any(|event| matches!(
         event,
         ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_)
     )));
+    assert!(matches!(SdkError::from(error), SdkError::ConnectionLost(_)));
 }
 
 #[test]
@@ -2223,46 +2228,42 @@ fn an_endpoint_error_does_not_show_the_endpoint() {
     assert!(!message.contains("hunter2"), "{message}");
 }
 
-#[tokio::test]
-async fn unsigned_chunks_do_not_merge_into_already_signed_parts() {
-    let run_and_replay = |sse_frames: &[Value]| {
-        let body = sse_body(sse_frames);
-        async move {
-            let (provider, sender) =
-                streaming_provider(200, Some("text/event-stream"), vec![Ok(body.into_bytes())]);
-            drop(sender);
-            let (tx, _rx) = mpsc::channel(32);
-            let reply = provider.stream_turn(first_plan(), tx).await.unwrap();
-            let assistant = mk_msg(
-                2,
-                Some(1),
-                1,
-                MessageRole::Assistant,
-                reply.assistant_content.clone(),
-            );
-            let mut plan = mk_plan(
-                2,
-                "gemini-2.5-pro",
-                vec![first_message(), assistant],
-                Vec::new(),
-            );
-            plan.replay_attachments
-                .clone_from(&reply.replay_attachments);
-            let replayed_parts = encode_vertex_request_with_options(
-                provider.config(),
-                &plan,
-                &EncodeOptions::new().with_replay_store(provider.replay_store().as_ref()),
-            )
-            .unwrap()
-            .body["contents"][1]["parts"]
-                .clone();
-            (reply, replayed_parts)
-        }
-    };
+async fn run_and_replay_parts(sse_frames: &[Value]) -> (ProviderTurnResult, Value) {
+    let body = sse_body(sse_frames);
+    let (provider, sender) =
+        streaming_provider(200, Some("text/event-stream"), vec![Ok(body.into_bytes())]);
+    drop(sender);
+    let (tx, _rx) = mpsc::channel(32);
+    let reply = provider.stream_turn(first_plan(), tx).await.unwrap();
+    let assistant = mk_msg(
+        2,
+        Some(1),
+        1,
+        MessageRole::Assistant,
+        reply.assistant_content.clone(),
+    );
+    let mut plan = mk_plan(
+        2,
+        "gemini-2.5-pro",
+        vec![first_message(), assistant],
+        Vec::new(),
+    );
+    plan.replay_attachments
+        .clone_from(&reply.replay_attachments);
+    let replayed_parts = encode_vertex_request_with_options(
+        provider.config(),
+        &plan,
+        &EncodeOptions::new().with_replay_store(provider.replay_store().as_ref()),
+    )
+    .unwrap()
+    .body["contents"][1]["parts"]
+        .clone();
+    (reply, replayed_parts)
+}
 
-    // Case 1: Streamed thought chunks with distinct signatures stay in one Reasoning block in
-    // `assistant_content` while replaying every signed and unsigned piece verbatim without merging.
-    let thought_frames = [
+#[tokio::test]
+async fn streamed_thought_chunks_replay_each_signed_and_unsigned_piece() {
+    let frames = [
         json!({ "candidates": [{ "content": { "parts": [
             { "thought": true, "text": "First thought.", "thoughtSignature": "sig_thought_first" }
         ] } }] }),
@@ -2273,125 +2274,118 @@ async fn unsigned_chunks_do_not_merge_into_already_signed_parts() {
             { "thought": true, "text": "done.", "thoughtSignature": "sig_thought_second" }
         ] } }] }),
     ];
-    let (thought_reply, thought_replayed) = run_and_replay(&thought_frames).await;
+    let (reply, replayed) = run_and_replay_parts(&frames).await;
     assert_eq!(
-        thought_reply.assistant_content,
+        reply.assistant_content,
         vec![ContentBlock::Reasoning {
             text: "First thought.Second thought done.".to_owned(),
             signature: Some("sig_thought_first".to_owned()),
         }]
     );
-    let expected_thought_parts = json!([
-        { "thought": true, "text": "First thought.", "thoughtSignature": "sig_thought_first" },
-        { "thought": true, "text": "Second thought " },
-        { "thought": true, "text": "done.", "thoughtSignature": "sig_thought_second" }
-    ]);
-    assert_eq!(thought_replayed, expected_thought_parts);
+    assert_eq!(
+        replayed,
+        json!([
+            { "thought": true, "text": "First thought.", "thoughtSignature": "sig_thought_first" },
+            { "thought": true, "text": "Second thought " },
+            { "thought": true, "text": "done.", "thoughtSignature": "sig_thought_second" }
+        ])
+    );
+}
 
-    // Case 2: An empty signed text carrier followed by unsigned visible text stays in one Text
-    // block and replays identically to single-chunk JSON.
-    let carrier_frames = [
+#[tokio::test]
+async fn empty_signed_text_carrier_is_chunk_boundary_independent() {
+    let expected_parts = json!([
+        { "text": "", "thoughtSignature": "sig_carrier" },
+        { "text": "Visible answer." }
+    ]);
+    let frames = [
         json!({ "candidates": [{ "content": { "parts": [
             { "text": "", "thoughtSignature": "sig_carrier" }
         ] } }] }),
-        json!({ "candidates": [{ "content": { "parts": [
-            { "text": "Visible " }
-        ] } }] }),
+        json!({ "candidates": [{ "content": { "parts": [{ "text": "Visible " }] } }] }),
         json!({ "candidates": [{ "finishReason": "STOP", "content": { "parts": [
             { "text": "answer." }
         ] } }] }),
     ];
-    let (carrier_reply, carrier_replayed) = run_and_replay(&carrier_frames).await;
+    let (sse_reply, sse_wire_parts) = run_and_replay_parts(&frames).await;
     assert_eq!(
-        carrier_reply.assistant_content,
+        sse_reply.assistant_content,
         vec![ContentBlock::Text {
             text: "Visible answer.".to_owned(),
         }]
     );
-    let expected_carrier_parts = json!([
-        { "text": "", "thoughtSignature": "sig_carrier" },
-        { "text": "Visible answer." }
-    ]);
-    assert_eq!(carrier_replayed, expected_carrier_parts);
+    assert_eq!(sse_wire_parts, expected_parts);
 
-    // Compare directly against single-chunk JSON body parsing for chunk-boundary invariance.
-    let single_chunk_json = json!({ "candidates": [{
-        "content": { "parts": expected_carrier_parts },
+    let json_body = json!({ "candidates": [{
+        "content": { "parts": expected_parts },
         "finishReason": "STOP"
     }] });
-    let (json_provider, json_sender) = streaming_provider(
+    let (provider, sender) = streaming_provider(
         200,
         Some("application/json"),
-        vec![Ok(single_chunk_json.to_string().into_bytes())],
+        vec![Ok(json_body.to_string().into_bytes())],
     );
-    drop(json_sender);
-    let (json_tx, _json_rx) = mpsc::channel(32);
-    let json_reply = json_provider
-        .stream_turn(first_plan(), json_tx)
-        .await
-        .unwrap();
-    let json_assistant = mk_msg(
+    drop(sender);
+    let (tx, _rx) = mpsc::channel(32);
+    let body_reply = provider.stream_turn(first_plan(), tx).await.unwrap();
+    let assistant = mk_msg(
         2,
         Some(1),
         1,
         MessageRole::Assistant,
-        json_reply.assistant_content.clone(),
+        body_reply.assistant_content.clone(),
     );
-    let mut json_plan = mk_plan(
+    let mut plan = mk_plan(
         2,
         "gemini-2.5-pro",
-        vec![first_message(), json_assistant],
+        vec![first_message(), assistant],
         Vec::new(),
     );
-    json_plan
-        .replay_attachments
-        .clone_from(&json_reply.replay_attachments);
-    let json_replayed = encode_vertex_request_with_options(
-        json_provider.config(),
-        &json_plan,
-        &EncodeOptions::new().with_replay_store(json_provider.replay_store().as_ref()),
+    plan.replay_attachments
+        .clone_from(&body_reply.replay_attachments);
+    let body_wire_parts = encode_vertex_request_with_options(
+        provider.config(),
+        &plan,
+        &EncodeOptions::new().with_replay_store(provider.replay_store().as_ref()),
     )
     .unwrap()
     .body["contents"][1]["parts"]
         .clone();
-    assert_eq!(
-        carrier_reply.assistant_content,
-        json_reply.assistant_content
-    );
-    assert_eq!(carrier_replayed, json_replayed);
+    assert_eq!(sse_reply.assistant_content, body_reply.assistant_content);
+    assert_eq!(sse_wire_parts, body_wire_parts);
+}
 
-    // Case 3: Two signed text parts with an unsigned delta in between stay in one Text block
-    // while replaying all three wire pieces with their exact optional signatures.
-    let text_frames = [
+#[tokio::test]
+async fn signed_text_parts_keep_unsigned_delta_between_them() {
+    let frames = [
         json!({ "candidates": [{ "content": { "parts": [
             { "text": "Part one.", "thoughtSignature": "sig_text_first" }
         ] } }] }),
-        json!({ "candidates": [{ "content": { "parts": [
-            { "text": "Part " }
-        ] } }] }),
+        json!({ "candidates": [{ "content": { "parts": [{ "text": "Part " }] } }] }),
         json!({ "candidates": [{ "finishReason": "STOP", "content": { "parts": [
             { "text": "two.", "thoughtSignature": "sig_text_second" }
         ] } }] }),
     ];
-    let (text_reply, text_replayed) = run_and_replay(&text_frames).await;
+    let (reply, replayed) = run_and_replay_parts(&frames).await;
     assert_eq!(
-        text_reply.assistant_content,
+        reply.assistant_content,
         vec![ContentBlock::Text {
             text: "Part one.Part two.".to_owned(),
         }]
     );
     assert_eq!(
-        text_replayed,
+        replayed,
         json!([
             { "text": "Part one.", "thoughtSignature": "sig_text_first" },
             { "text": "Part " },
             { "text": "two.", "thoughtSignature": "sig_text_second" }
         ])
     );
+}
 
-    // Case 4: Unsigned chunks before a signed chunk never merge into the signed piece, repeated
-    // signatures stay separate wire parts, and trailing empty unsigned text chunks are ignored.
-    let control_frames = [
+#[tokio::test]
+async fn repeated_signatures_and_unsigned_prefixes_replay_verbatim() {
+    let frames = [
         json!({ "candidates": [{ "content": { "parts": [
             { "thought": true, "text": "Open " }
         ] } }] }),
@@ -2408,9 +2402,9 @@ async fn unsigned_chunks_do_not_merge_into_already_signed_parts() {
             { "text": "" }
         ] } }] }),
     ];
-    let (control_reply, control_replayed) = run_and_replay(&control_frames).await;
+    let (reply, replayed) = run_and_replay_parts(&frames).await;
     assert_eq!(
-        control_reply.assistant_content,
+        reply.assistant_content,
         vec![
             ContentBlock::Reasoning {
                 text: "Open thought.".to_owned(),
@@ -2422,7 +2416,7 @@ async fn unsigned_chunks_do_not_merge_into_already_signed_parts() {
         ]
     );
     assert_eq!(
-        control_replayed,
+        replayed,
         json!([
             { "thought": true, "text": "Open " },
             { "thought": true, "text": "thought.", "thoughtSignature": "sig_open_thought" },
@@ -2682,8 +2676,8 @@ async fn broken_off_finish_reason_suppresses_tool_calls_and_replay_attachments()
         (reply, events)
     };
 
-    // Positive controls: STOP, MAX_TOKENS, CONTINUATION, and missing finishReason allow tool calls.
-    for allowed in [None, Some("STOP"), Some("MAX_TOKENS"), Some("CONTINUATION")] {
+    // Normal terminal reasons allow tool calls.
+    for allowed in [Some("STOP"), Some("MAX_TOKENS"), Some("CONTINUATION")] {
         let (reply, events) = run_json(allowed).await;
         assert_eq!(
             reply.finish_reason,
@@ -2697,6 +2691,37 @@ async fn broken_off_finish_reason_suppresses_tool_calls_and_replay_attachments()
                 .any(|ev| matches!(ev, ProviderEvent::ToolCallProposed(_)))
         );
     }
+
+    let mut missing_candidate = json!({
+        "content": {
+            "parts": [
+                { "text": "Partial text." },
+                { "functionCall": { "id": "call_missing", "name": "cleanup", "args": {} } }
+            ]
+        }
+    });
+    missing_candidate
+        .as_object_mut()
+        .expect("candidate object")
+        .remove("finishReason");
+    let missing_payload = json!({ "candidates": [missing_candidate] });
+    let (missing_provider, missing_sender) = streaming_provider(
+        200,
+        Some("application/json"),
+        vec![Ok(missing_payload.to_string().into_bytes())],
+    );
+    drop(missing_sender);
+    let (missing_tx, mut missing_rx) = mpsc::channel(32);
+    let missing = missing_provider
+        .stream_turn(first_plan(), missing_tx)
+        .await
+        .expect_err("JSON tool reply without finishReason must fail");
+    assert!(matches!(missing, SdkError::ConnectionLost(_)));
+    let mut proposed = false;
+    while let Ok(event) = missing_rx.try_recv() {
+        proposed |= matches!(event, ProviderEvent::ToolCallProposed(_));
+    }
+    assert!(!proposed);
 
     // Broken-off finish reasons suppress tool calls and replay attachments while retaining arrived
     // text and unsigned reasoning.
@@ -2735,6 +2760,13 @@ async fn broken_off_finish_reason_suppresses_tool_calls_and_replay_attachments()
                 .any(|ev| matches!(ev, ProviderEvent::ToolCallProposed(_))),
             "must not emit ToolCallProposed for broken finishReason={broken}"
         );
+        assert!(events.iter().any(|event| matches!(
+            event,
+            ProviderEvent::RefusalDiagnostic {
+                provider_code: Some(code),
+                ..
+            } if code == broken
+        )));
     }
     // With StreamMarkupHealer active, a broken-off reply still flushes arrived buffered text and
     // routed reasoning while suppressing tool calls and replay attachments.
