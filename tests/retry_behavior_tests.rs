@@ -883,6 +883,97 @@ async fn mid_stream_failure_after_assistant_delta_is_never_retried() {
 }
 
 #[tokio::test]
+async fn pre_response_connection_loss_retries_before_any_output() {
+    let broker = Arc::new(QueuedHttpBroker::new(vec![
+        Err(SdkError::connection_lost("connection refused")),
+        Ok(HttpBrokerResponse {
+            status: 200,
+            headers: BTreeMap::from([("content-type".to_owned(), "text/event-stream".to_owned())]),
+            body: sse_text_reply("vtx_after_refusal", "Recovered").into_bytes(),
+            final_url: "https://aiplatform.googleapis.com".to_owned(),
+            redirect_count: 0,
+        }),
+    ]));
+    let provider = VertexGeminiProvider::new(
+        mock_config().with_retry_policy(
+            RetryPolicy::default()
+                .with_max_attempts(2)
+                .with_base_delay(Duration::from_millis(1)),
+        ),
+        broker.clone(),
+    )
+    .unwrap();
+
+    let (tx, rx) = mpsc::channel(16);
+    let result = provider
+        .stream_turn_typed(user_text_plan("retry refused connection"), tx)
+        .await
+        .expect("pre-response connection loss should retry");
+    let events = drain_events(rx).await;
+
+    assert_eq!(broker.attempts(), 2);
+    assert_eq!(result.response_id.as_deref(), Some("vtx_after_refusal"));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, ProviderEvent::RequestAcknowledged { .. }))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn done_without_finish_reason_retries_pre_delta() {
+    let incomplete = format!(
+        "data: {}\n\ndata: [DONE]\n\n",
+        json!({ "responseId": "vtx_missing_finish", "candidates": [] })
+    );
+    let headers = BTreeMap::from([("content-type".to_owned(), "text/event-stream".to_owned())]);
+    let broker = Arc::new(QueuedHttpBroker::new(vec![
+        Ok(HttpBrokerResponse {
+            status: 200,
+            headers: headers.clone(),
+            body: incomplete.into_bytes(),
+            final_url: "https://aiplatform.googleapis.com".to_owned(),
+            redirect_count: 0,
+        }),
+        Ok(HttpBrokerResponse {
+            status: 200,
+            headers,
+            body: sse_text_reply("vtx_finish_retry", "Complete").into_bytes(),
+            final_url: "https://aiplatform.googleapis.com".to_owned(),
+            redirect_count: 0,
+        }),
+    ]));
+    let provider = VertexGeminiProvider::new(
+        mock_config().with_retry_policy(
+            RetryPolicy::default()
+                .with_max_attempts(2)
+                .with_base_delay(Duration::from_millis(1)),
+        ),
+        broker.clone(),
+    )
+    .unwrap();
+
+    let (tx, rx) = mpsc::channel(16);
+    let result = provider
+        .stream_turn_typed(user_text_plan("retry incomplete stream"), tx)
+        .await
+        .expect("incomplete pre-delta stream should retry");
+    let events = drain_events(rx).await;
+
+    assert_eq!(broker.attempts(), 2);
+    assert_eq!(result.response_id.as_deref(), Some("vtx_finish_retry"));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, ProviderEvent::RequestAcknowledged { .. }))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
 async fn pre_delta_connection_reset_before_any_output_retries_without_duplicate_ack() {
     let sse_headers = BTreeMap::from([("content-type".to_owned(), "text/event-stream".to_owned())]);
     let metadata_only_chunk = format!(

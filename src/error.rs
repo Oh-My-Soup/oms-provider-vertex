@@ -96,6 +96,10 @@ pub enum VertexError {
     #[error("malformed Google Vertex AI payload: {0}")]
     MalformedResponse(String),
 
+    /// Response stream ended before an explicit `finishReason`, leaving its outcome incomplete.
+    #[error("incomplete Google Vertex AI response: {0}")]
+    IncompleteResponse(String),
+
     /// Verbatim `thoughtSignature` or correlation replay payload failed digest verification.
     #[error("replay payload integrity error: {0}")]
     ReplayIntegrityError(String),
@@ -201,6 +205,7 @@ impl From<VertexError> for SdkError {
             VertexError::StreamReceiverClosed => {
                 Self::Cancelled("provider event receiver dropped".to_owned())
             }
+            VertexError::IncompleteResponse(message) => Self::connection_lost(message),
             VertexError::MalformedNativeCorrelation { .. }
             | VertexError::IdOverflow(_)
             | VertexError::ThinkingLoopDetected { .. }

@@ -6,7 +6,7 @@ use oms_contracts::{ExecutionOwner, LogicalCallId, ProviderCallId, TurnId};
 pub use oms_provider_support::{
     InMemoryReplayPayloadStore, ReplayPayloadStore, load_verified_payload, store_verified_payload,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de};
 
 /// Kind of Vertex Gemini model output part carrying a verbatim `thoughtSignature`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -20,15 +20,51 @@ pub enum VertexSignedPartKind {
     FunctionCall,
 }
 
-/// One verbatim wire piece of a streamed `Thought` or `Text` block, with the signature it
-/// arrived with.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// One verbatim wire segment of a streamed `Thought` or `Text` block.
+///
+/// Only the byte length is persisted because [`VertexSignedPartRecord::text`] already owns the
+/// complete text. Deserialization also accepts the legacy `{ "text": ... }` representation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct VertexSignedSegment {
-    /// Exact text of this wire part (may be empty `""`, e.g. a trailing signed carrier chunk).
-    pub text: String,
-    /// Exact immutable `thoughtSignature` bytes that arrived on this piece, if any.
+    /// UTF-8 byte length of this wire part (zero for an empty signed carrier).
+    pub byte_len: usize,
+    /// Exact immutable `thoughtSignature` bytes that arrived on this segment, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thought_signature: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for VertexSignedSegment {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct WireSegment {
+            #[serde(default)]
+            byte_len: Option<usize>,
+            #[serde(default)]
+            text: Option<String>,
+            #[serde(default)]
+            thought_signature: Option<String>,
+        }
+
+        let wire = WireSegment::deserialize(deserializer)?;
+        let byte_len = match (wire.byte_len, wire.text) {
+            (Some(byte_len), None) => byte_len,
+            (None, Some(text)) => text.len(),
+            (Some(byte_len), Some(text)) if byte_len == text.len() => byte_len,
+            (Some(_), Some(_)) => {
+                return Err(de::Error::custom(
+                    "signed segment byte_len does not match legacy text",
+                ));
+            }
+            (None, None) => return Err(de::Error::missing_field("byte_len")),
+        };
+        Ok(Self {
+            byte_len,
+            thought_signature: wire.thought_signature,
+        })
+    }
 }
 
 /// Single verbatim `thoughtSignature` record captured from a Vertex Gemini model turn.
@@ -44,12 +80,11 @@ pub struct VertexSignedPartRecord {
     /// field holds the first signature in the block.
     pub thought_signature: String,
     /// Exact text associated with a `Thought` or `Text` part (may be empty `""`).
-    /// When `segments` is non-empty, this equals the concatenation of all segment texts.
+    /// Segment records reference non-overlapping ranges of this string by UTF-8 byte length.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
-    /// Per-piece split of a streamed `Thought` or `Text` block when signed and unsigned pieces
-    /// (or multiple signed pieces) arrived across chunks. Empty when the whole part carries
-    /// `thought_signature` as a single wire part.
+    /// Per-wire-part byte lengths and signatures for streamed `Thought` or `Text` blocks.
+    /// Empty when the whole part carries `thought_signature` as a single wire part.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub segments: Vec<VertexSignedSegment>,
     /// Tool name when `kind == FunctionCall`.
@@ -98,4 +133,26 @@ pub struct VertexCorrelationPayload {
     #[serde(default)]
     pub covered_entries: Vec<u64>,
     pub correlations: Vec<VertexCallCorrelation>,
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::VertexSignedSegment;
+
+    #[test]
+    fn signed_segment_reads_legacy_text_and_writes_only_byte_length() {
+        let segment: VertexSignedSegment = serde_json::from_value(json!({
+            "text": "é",
+            "thought_signature": "sig"
+        }))
+        .expect("legacy signed segment");
+        assert_eq!(segment.byte_len, 2);
+        assert_eq!(segment.thought_signature.as_deref(), Some("sig"));
+
+        let encoded = serde_json::to_value(segment).expect("current signed segment");
+        assert_eq!(encoded["byte_len"], 2);
+        assert!(encoded.get("text").is_none());
+    }
 }

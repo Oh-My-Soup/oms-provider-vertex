@@ -21,20 +21,41 @@ pub(super) enum ThoughtOrigin {
     Healed,
 }
 
-#[derive(Debug, Clone)]
-pub(super) struct TextPiece {
-    pub(super) text: String,
-    pub(super) thought_signature: Option<String>,
+fn append_segment(
+    text: &mut String,
+    segments: &mut Vec<VertexSignedSegment>,
+    piece: &str,
+    thought_signature: Option<String>,
+) {
+    if piece.is_empty() && thought_signature.is_none() {
+        return;
+    }
+    text.push_str(piece);
+    if thought_signature.is_none() {
+        if let Some(last) = segments
+            .last_mut()
+            .filter(|last| last.thought_signature.is_none())
+        {
+            last.byte_len += piece.len();
+            return;
+        }
+    }
+    segments.push(VertexSignedSegment {
+        byte_len: piece.len(),
+        thought_signature,
+    });
 }
 
 #[derive(Debug, Clone)]
 pub(super) enum PartState {
     Thought {
-        pieces: Vec<TextPiece>,
+        text: String,
+        segments: Vec<VertexSignedSegment>,
         origin: ThoughtOrigin,
     },
     Text {
-        pieces: Vec<TextPiece>,
+        text: String,
+        segments: Vec<VertexSignedSegment>,
     },
     FunctionCall {
         logical_call_id: LogicalCallId,
@@ -46,80 +67,38 @@ pub(super) enum PartState {
     },
 }
 
-pub(super) fn push_text_piece(
-    pieces: &mut Vec<TextPiece>,
-    piece: &str,
-    thought_sig: Option<String>,
-) {
-    if piece.is_empty() && thought_sig.is_none() {
-        return;
-    }
-    if thought_sig.is_none() {
-        if let Some(last) = pieces
-            .last_mut()
-            .filter(|last| last.thought_signature.is_none())
-        {
-            last.text.push_str(piece);
-            return;
-        }
-    }
-    pieces.push(TextPiece {
-        text: piece.to_owned(),
-        thought_signature: thought_sig,
-    });
-}
-
-pub(super) fn join_pieces(pieces: &[TextPiece]) -> String {
-    let total_len: usize = pieces.iter().map(|piece| piece.text.len()).sum();
-    let mut joined = String::with_capacity(total_len);
-    for piece in pieces {
-        joined.push_str(&piece.text);
-    }
-    joined
-}
-
-pub(super) fn pieces_to_segments(pieces: &[TextPiece]) -> Vec<VertexSignedSegment> {
-    if pieces.len() <= 1 {
+pub(super) fn replay_segments(segments: Vec<VertexSignedSegment>) -> Vec<VertexSignedSegment> {
+    if segments.len() <= 1 {
         Vec::new()
     } else {
-        pieces
-            .iter()
-            .map(|piece| VertexSignedSegment {
-                text: piece.text.clone(),
-                thought_signature: piece.thought_signature.clone(),
-            })
-            .collect()
+        segments
     }
 }
 
 pub(super) fn append_thought_part(
     parts: &mut Vec<PartState>,
     piece: &str,
-    thought_sig: Option<String>,
+    thought_signature: Option<String>,
     origin: ThoughtOrigin,
-    allow_coalesce: bool,
 ) {
-    // Keep consecutive streamed thought chunks of the same origin inside one logical Reasoning
-    // block while preserving exact per-piece signature boundaries for replay (only coalescing
-    // adjacent unsigned chunks so signed and unsigned pieces are never merged together).
-    if allow_coalesce {
-        if let Some(PartState::Thought {
-            pieces,
-            origin: existing_origin,
-        }) = parts.last_mut()
-        {
-            if *existing_origin == origin {
-                push_text_piece(pieces, piece, thought_sig);
-                return;
-            }
+    if let Some(PartState::Thought {
+        text,
+        segments,
+        origin: existing_origin,
+    }) = parts.last_mut()
+    {
+        if *existing_origin == origin {
+            append_segment(text, segments, piece, thought_signature);
+            return;
         }
     }
-    if !piece.is_empty() || thought_sig.is_some() {
+    if !piece.is_empty() || thought_signature.is_some() {
+        let mut text = String::with_capacity(piece.len());
+        let mut segments = Vec::with_capacity(1);
+        append_segment(&mut text, &mut segments, piece, thought_signature);
         parts.push(PartState::Thought {
-            pieces: vec![TextPiece {
-                text: piece.to_owned(),
-                thought_signature: thought_sig,
-            }],
+            text,
+            segments,
             origin,
         });
     }
@@ -128,38 +107,34 @@ pub(super) fn append_thought_part(
 pub(super) fn append_text_part(
     parts: &mut Vec<PartState>,
     piece: &str,
-    thought_sig: Option<String>,
-    allow_coalesce: bool,
+    thought_signature: Option<String>,
 ) {
-    if allow_coalesce {
-        if let Some(PartState::Text { pieces }) = parts.last_mut() {
-            push_text_piece(pieces, piece, thought_sig);
-            return;
-        }
+    if let Some(PartState::Text { text, segments }) = parts.last_mut() {
+        append_segment(text, segments, piece, thought_signature);
+        return;
     }
-    if !piece.is_empty() || thought_sig.is_some() {
-        parts.push(PartState::Text {
-            pieces: vec![TextPiece {
-                text: piece.to_owned(),
-                thought_signature: thought_sig,
-            }],
-        });
+    if !piece.is_empty() || thought_signature.is_some() {
+        let mut text = String::with_capacity(piece.len());
+        let mut segments = Vec::with_capacity(1);
+        append_segment(&mut text, &mut segments, piece, thought_signature);
+        parts.push(PartState::Text { text, segments });
     }
 }
 
 /// Append a healer holdback suffix that came from the exact same signed wire chunk as the
-/// trailing [`TextPiece`], avoiding synthetic signature duplication on flush.
+/// trailing signed segment, avoiding synthetic signature duplication on flush.
 pub(super) fn append_same_chunk_text_tail(
     parts: &mut [PartState],
     piece: &str,
     expected_sig: &str,
 ) -> bool {
-    if let Some(PartState::Text { pieces }) = parts.last_mut() {
-        if let Some(last) = pieces
+    if let Some(PartState::Text { text, segments }) = parts.last_mut() {
+        if let Some(last) = segments
             .last_mut()
             .filter(|last| last.thought_signature.as_deref() == Some(expected_sig))
         {
-            last.text.push_str(piece);
+            text.push_str(piece);
+            last.byte_len += piece.len();
             return true;
         }
     }
