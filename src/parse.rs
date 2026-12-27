@@ -198,28 +198,6 @@ impl StreamAccumulator {
     }
 }
 
-async fn process_sse_data(
-    data: &str,
-    acc: &mut StreamAccumulator,
-    ctx: &ParseContext,
-    id_alloc: &LogicalCallIdAllocator,
-    gate: &mut EventGate<'_>,
-) -> Result<bool, VertexError> {
-    let trimmed = data.trim();
-    if trimmed.is_empty() {
-        return Ok(false);
-    }
-    if trimmed == "[DONE]" {
-        return Ok(true);
-    }
-
-    let chunk: Value = serde_json::from_str(trimmed).map_err(|error| {
-        VertexError::MalformedResponse(format!("invalid Vertex SSE JSON chunk: {error}"))
-    })?;
-    ingest_chunk(acc, &chunk, ctx, id_alloc, gate).await?;
-    Ok(false)
-}
-
 fn chunk_has_end_marker(chunk: &Value) -> bool {
     let prompt_blocked = chunk
         .pointer("/promptFeedback/blockReason")

@@ -5,9 +5,10 @@ use oms_provider_support::{
     EventGate, MAX_SSE_BODY_BYTES, MAX_SSE_LINE_BYTES, SseBodyError, SseDecoder, SseFrame,
     SseUtf8Error,
 };
+use serde_json::Value;
 use tokio::sync::mpsc;
 
-use super::{ParseContext, StreamAccumulator, VertexStreamHooks, finalize_turn, process_sse_data};
+use super::{ParseContext, StreamAccumulator, VertexStreamHooks, finalize_turn, ingest_chunk};
 use crate::{config::LogicalCallIdAllocator, error::VertexError, replay::ReplayPayloadStore};
 
 /// Typed stream-finalization error separating premature EOF before `finishReason` (retryable
@@ -37,6 +38,8 @@ pub struct VertexSseParser {
     done: bool,
     total_bytes: usize,
     current_line_bytes: usize,
+    previous_byte: Option<u8>,
+    last_byte: Option<u8>,
 }
 
 impl VertexSseParser {
@@ -53,6 +56,8 @@ impl VertexSseParser {
             done: false,
             total_bytes: 0,
             current_line_bytes: 0,
+            previous_byte: None,
+            last_byte: None,
         }
     }
 
@@ -89,6 +94,8 @@ impl VertexSseParser {
             }));
         }
         for &byte in chunk {
+            self.previous_byte = self.last_byte;
+            self.last_byte = Some(byte);
             if byte == b'\n' || byte == b'\r' {
                 if self.current_line_bytes > MAX_SSE_LINE_BYTES {
                     return Err(sse_limit_error(SseBodyError::LineTooLong {
@@ -103,7 +110,10 @@ impl VertexSseParser {
 
         self.decoder.push(chunk);
         while let Some(frame) = self.decoder.next_frame().map_err(sse_utf8_error)? {
-            if self.process_frame(&frame, ctx, id_alloc, gate).await? {
+            if self
+                .process_frame(&frame, ctx, id_alloc, gate, false)
+                .await?
+            {
                 self.done = true;
                 break;
             }
@@ -141,15 +151,24 @@ impl VertexSseParser {
                     },
                 )));
             }
-            if let Some(frame) = self
-                .decoder
-                .finish()
-                .map_err(|err| StreamFinishError::Fatal(sse_utf8_error(err)))?
-            {
+            let frame_is_blank_line_terminated =
+                self.last_byte == Some(b'\r') && matches!(self.previous_byte, Some(b'\n' | b'\r'));
+            if let Some(frame) = self.decoder.finish().map_err(|err| {
+                if err.truncated_bytes > 0 && !self.acc.has_end_marker() {
+                    return StreamFinishError::PrematureEof(VertexError::IncompleteResponse(
+                        "stream ended inside an SSE UTF-8 character".to_owned(),
+                    ));
+                }
+
+                StreamFinishError::Fatal(sse_utf8_error(err))
+            })? {
                 self.done = self
-                    .process_frame(&frame, ctx, id_alloc, gate)
+                    .process_frame(&frame, ctx, id_alloc, gate, !frame_is_blank_line_terminated)
                     .await
-                    .map_err(StreamFinishError::Fatal)?;
+                    .map_err(|err| match err {
+                        VertexError::IncompleteResponse(_) => StreamFinishError::PrematureEof(err),
+                        _ => StreamFinishError::Fatal(err),
+                    })?;
             }
         }
 
@@ -173,12 +192,31 @@ impl VertexSseParser {
         ctx: &ParseContext,
         id_alloc: &LogicalCallIdAllocator,
         gate: &mut EventGate<'_>,
+        trailing: bool,
     ) -> Result<bool, VertexError> {
         let length = frame.data.len();
         if length > MAX_SSE_LINE_BYTES {
             return Err(sse_limit_error(SseBodyError::FrameTooLong { length }));
         }
-        process_sse_data(&frame.data, &mut self.acc, ctx, id_alloc, gate).await
+
+        let data = frame.data.trim();
+        if data.is_empty() {
+            return Ok(false);
+        }
+
+        if data == "[DONE]" {
+            return Ok(true);
+        }
+
+        let chunk: Value = serde_json::from_str(data).map_err(|error| {
+            if trailing && error.is_eof() && !self.acc.has_end_marker() {
+                return VertexError::IncompleteResponse("stream ended inside SSE JSON".to_owned());
+            }
+
+            VertexError::MalformedResponse(format!("invalid Vertex SSE JSON chunk: {error}"))
+        })?;
+        ingest_chunk(&mut self.acc, &chunk, ctx, id_alloc, gate).await?;
+        Ok(false)
     }
 }
 
