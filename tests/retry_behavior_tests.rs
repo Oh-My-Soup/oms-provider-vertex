@@ -1642,3 +1642,60 @@ fn in_band_error_names_have_the_http_status_of_the_google_api() {
         );
     }
 }
+
+#[tokio::test]
+async fn only_unterminated_truncated_frames_retry_before_output() {
+    for (tail, retry) in [
+        (&b"data: {\"candidates\":[{\"con"[..], true),
+        (b"data: {\"text\":\"\xe2\x82", true),
+        (b"data: {\"candidates\":[{\"con\n\n", false),
+        (b"data: {\"candidates\":[{\"con\r\r", false),
+        (b"data: {\"candidates\":[{\"con\r\n\r", false),
+        (b"data: \xff", false),
+        (b"data: {\"text\":\"\xe2\x82\r", false),
+        (b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"visible\"}]}}]}\n\ndata: {", false),
+        (
+            b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"visible\"}]}}]}\n\ndata: \xe2\x82",
+            false,
+        ),
+        (b"data: {bad}", false),
+        (
+            b"data: {\"candidates\":[{\"finishReason\":\"STOP\"}]}\n\ndata: {",
+            false,
+        ),
+        (
+            b"data: {\"candidates\":[{\"finishReason\":\"STOP\"}]}\n\ndata: \xe2\x82",
+            false,
+        ),
+    ] {
+        let stream = |body: Vec<u8>| ScriptedStream {
+            status: 200,
+            headers: BTreeMap::from([("content-type".to_owned(), "text/event-stream".to_owned())]),
+            chunks: vec![Ok(body)],
+        };
+        let broker = Arc::new(QueuedStreamBroker::new(vec![
+            stream(tail.to_vec()),
+            stream(sse_text_reply("recovered", "done").into_bytes()),
+        ]));
+        let policy = RetryPolicy::default()
+            .with_max_attempts(2)
+            .with_base_delay(Duration::from_millis(1));
+        let provider =
+            VertexGeminiProvider::new(mock_config().with_retry_policy(policy), broker.clone())
+                .unwrap();
+        let (tx, _rx) = mpsc::channel(32);
+        let result = provider
+            .stream_turn_typed(user_text_plan("cut frame"), tx)
+            .await;
+
+        assert_eq!(result.is_ok(), retry, "{tail:?}: {result:?}");
+        assert_eq!(broker.attempts(), if retry { 2 } else { 1 });
+        let complete_cr_frame = tail.ends_with(b"\r\r") || tail.ends_with(b"\r\n\r");
+        if complete_cr_frame {
+            assert!(
+                matches!(&result, Err(VertexError::MalformedResponse(_))),
+                "{tail:?}: {result:?}"
+            );
+        }
+    }
+}
